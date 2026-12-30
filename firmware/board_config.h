@@ -12,6 +12,22 @@
 #define PICOLAB_HW_TARGET HW_PICOLAB_REV2
 #endif
 
+// System clock in kHz. Above 200 MHz the core voltage is raised at start-up. The
+// ADC clock follows it, and the 133 MHz flash limit caps it at 266 MHz.
+#ifndef PICOLAB_SYS_CLOCK_KHZ
+#define PICOLAB_SYS_CLOCK_KHZ 192000
+#endif
+// Core voltage in mV (1150 to 1300, 50 mV steps) applied when the clock is above 200 MHz.
+#ifndef PICOLAB_VREG_MV
+#define PICOLAB_VREG_MV 1200
+#endif
+#if PICOLAB_VREG_MV < 1150 || PICOLAB_VREG_MV > 1300 || (PICOLAB_VREG_MV % 50) != 0
+#error "PICOLAB_VREG_MV must be 1150 to 1300 in 50 mV steps"
+#endif
+#if PICOLAB_SYS_CLOCK_KHZ < 100000 || PICOLAB_SYS_CLOCK_KHZ > 266000
+#error "PICOLAB_SYS_CLOCK_KHZ must be between 100000 and 266000"
+#endif
+
 #define PICOLAB_NUM_DIGITAL_PINS 8
 #define PICOLAB_NUM_ANALOG_CHANNELS 4
 #define PICOLAB_UNUSED_PIN 0xFFu
@@ -125,8 +141,8 @@ static const uint8_t PICOLAB_ADC_GPIOS[PICOLAB_NUM_ANALOG_CHANNELS] = {44, 45, 4
 #define PICOLAB_RAIL_I2C_ADDR 0x60u
 #define PICOLAB_RAIL_EN_PIN 15
 #define PICOLAB_RAIL_ALT_PIN 25
-#define PICOLAB_RAIL_VOUT_MIN_MV 500u
-#define PICOLAB_RAIL_VOUT_MAX_MV 5150u
+#define PICOLAB_RAIL_VOUT_MIN_MV 800u
+#define PICOLAB_RAIL_VOUT_MAX_MV 5000u
 #define PICOLAB_RAIL_FB_GAIN 3.15f
 
 #define PICOLAB_HAS_NEOPIXEL 1
@@ -185,8 +201,8 @@ static const uint8_t PICOLAB_ADC_GPIOS[PICOLAB_NUM_ANALOG_CHANNELS] = {44, 45, 4
 #define PICOLAB_RAIL_I2C_ADDR 0x60u
 #define PICOLAB_RAIL_EN_PIN 15
 #define PICOLAB_RAIL_ALT_PIN 25
-#define PICOLAB_RAIL_VOUT_MIN_MV 500u
-#define PICOLAB_RAIL_VOUT_MAX_MV 5150u
+#define PICOLAB_RAIL_VOUT_MIN_MV 800u
+#define PICOLAB_RAIL_VOUT_MAX_MV 5000u
 #define PICOLAB_RAIL_FB_GAIN 3.15f
 
 #define PICOLAB_HAS_NEOPIXEL 1

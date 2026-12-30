@@ -145,11 +145,30 @@ static __inline void free_entry(dhcp_entry_t *entry)
 	memset(entry->mac, 0, 6);
 }
 
+/* Leases never expire here, so when hosts with new (e.g. randomized) addresses have used up the
+   pool, hand out the entries again in turn. Only one host is attached at a time. */
+static dhcp_entry_t *recycle_address(void)
+{
+	static int next = 0;
+	dhcp_entry_t *entry;
+	if (config->num_entry <= 0) return NULL;
+	entry = &config->entries[next++ % config->num_entry];
+	free_entry(entry);
+	return entry;
+}
+
 static uint8_t *find_dhcp_option(uint8_t *attrs, int size, uint8_t attr)
 {
 	int i = 0;
 	while ((i + 1) < size)
 	{
+		/* PAD and END have no length byte */
+		if (attrs[i] == DHCP_END) return NULL;
+		if (attrs[i] == DHCP_PAD)
+		{
+			i++;
+			continue;
+		}
 		int next = i + attrs[i + 1] + 2;
 		if (next > size) return NULL;
 		if (attrs[i] == attr)
@@ -283,110 +302,151 @@ dest_broadcast:
 
 }
 
+/* Turns the received request in dhcp_data into a reply and sends it */
+static void send_reply(struct udp_pcb *upcb, struct netif *netif, uint8_t msg_type,
+	const dhcp_entry_t *entry, u16_t port)
+{
+	struct pbuf *pp;
+	ip_addr_t dest_addr;
+	bool is_nak = msg_type == DHCP_NAK;
+
+	dhcp_data.dp_op = 2; /* reply */
+	dhcp_data.dp_secs = 0;
+	dhcp_data.dp_flags = 0;
+	memset(dhcp_data.dp_yiaddr, 0, sizeof(dhcp_data.dp_yiaddr));
+	memset(dhcp_data.dp_siaddr, 0, sizeof(dhcp_data.dp_siaddr));
+	memset(dhcp_data.dp_legacy, 0, sizeof(dhcp_data.dp_legacy));
+	memcpy(dhcp_data.dp_magic, magic_cookie, 4);
+	memset(dhcp_data.dp_options, 0, sizeof(dhcp_data.dp_options));
+
+	if (is_nak)
+	{
+		/* A NAK carries no address and no lease parameters */
+		uint8_t *opt = dhcp_data.dp_options;
+		memset(dhcp_data.dp_ciaddr, 0, sizeof(dhcp_data.dp_ciaddr));
+		*opt++ = DHCP_MESSAGETYPE;
+		*opt++ = 1;
+		*opt++ = DHCP_NAK;
+		*opt++ = DHCP_SERVERID;
+		*opt++ = 4;
+		set_ip(opt, *netif_ip4_addr(netif));
+		opt += 4;
+		*opt = DHCP_END;
+	}
+	else
+	{
+		set_ip(dhcp_data.dp_yiaddr, entry->addr);
+		fill_options(dhcp_data.dp_options,
+			msg_type,
+			config->domain,
+			config->dns,
+			entry->lease,
+			*netif_ip4_addr(netif),
+			config->router,
+			*netif_ip4_netmask(netif));
+	}
+
+	pp = pbuf_alloc(PBUF_TRANSPORT, sizeof(dhcp_data), PBUF_POOL);
+	if (pp == NULL) return;
+	pbuf_take(pp, &dhcp_data, sizeof(dhcp_data));
+	/* RFC 2131 compliant destination selection */
+	dest_addr = get_dhcp_destination(netif, &dhcp_data, is_nak ? NULL : &entry->addr, is_nak);
+	udp_sendto(upcb, pp, &dest_addr, port);
+	pbuf_free(pp);
+}
+
+static void handle_request(struct udp_pcb *upcb, struct netif *netif, u16_t port)
+{
+	const int options_size = sizeof(dhcp_data.dp_options);
+	ip4_addr_t own = *netif_ip4_addr(netif);
+	ip4_addr_t requested;
+	dhcp_entry_t *entry;
+	dhcp_entry_t *previous;
+	uint8_t *ptr;
+	bool for_us = false;
+
+	/* The client names the server it has chosen when it answers an offer */
+	ptr = find_dhcp_option(dhcp_data.dp_options, options_size, DHCP_SERVERID);
+	if (ptr != NULL)
+	{
+		if (ptr[1] != 4 || get_ip(ptr + 2).addr != own.addr) return;
+		for_us = true;
+	}
+
+	/* A renewing client has no requested address option and puts its address in ciaddr */
+	ptr = find_dhcp_option(dhcp_data.dp_options, options_size, DHCP_IPADDRESS);
+	if (ptr != NULL)
+	{
+		if (ptr[1] != 4) return;
+		requested = get_ip(ptr + 2);
+	}
+	else
+	{
+		requested = get_ip(dhcp_data.dp_ciaddr);
+	}
+	if (requested.addr == 0) return;
+
+	entry = entry_by_ip(requested);
+	if (entry == NULL || (!is_vacant(entry) && memcmp(entry->mac, dhcp_data.dp_chaddr, 6) != 0))
+	{
+		/* Tell the client to start over instead of letting it time out. Stay silent about
+		   addresses of other networks, which another server may have handed out. */
+		if (for_us || ip4_addr_netcmp(&requested, &own, netif_ip4_netmask(netif)))
+			send_reply(upcb, netif, DHCP_NAK, NULL, port);
+		return;
+	}
+
+	previous = entry_by_mac(dhcp_data.dp_chaddr);
+	if (previous != NULL && previous != entry) free_entry(previous);
+	memcpy(entry->mac, dhcp_data.dp_chaddr, 6);
+	send_reply(upcb, netif, DHCP_ACK, entry, port);
+}
+
 static void udp_recv_proc(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
 {
+	static const uint8_t no_mac[6];
 	uint8_t *ptr;
 	dhcp_entry_t *entry;
-	struct pbuf *pp;
 	struct netif *netif = netif_get_by_index(p->if_idx);
-	ip_addr_t dest_addr;
+	unsigned n;
 
 	(void)arg;
 	(void)addr;
 
-	unsigned n = p->len;
-	if (n > sizeof(dhcp_data)) n = sizeof(dhcp_data);
-	memcpy(&dhcp_data, p->payload, n);
+	/* Clear first, so that a short packet is not completed with parts of the previous one */
+	memset(&dhcp_data, 0, sizeof(dhcp_data));
+	n = pbuf_copy_partial(p, &dhcp_data, sizeof(dhcp_data), 0);
+	pbuf_free(p);
+
+	/* An all-zero address marks free entries */
+	if (netif == NULL || n <= offsetof(DHCP_TYPE, dp_options) || dhcp_data.dp_op != 1 ||
+		memcmp(dhcp_data.dp_chaddr, no_mac, 6) == 0) return;
 
 	ptr = find_dhcp_option(dhcp_data.dp_options, sizeof(dhcp_data.dp_options), DHCP_MESSAGETYPE);
-	if (ptr == NULL)
-	{
-		pbuf_free(p);
-		return;
-	}
+	if (ptr == NULL || ptr[1] != 1) return;
 
 	switch (ptr[2])
 	{
 		case DHCP_DISCOVER:
 			entry = entry_by_mac(dhcp_data.dp_chaddr);
 			if (entry == NULL) entry = vacant_address();
+			if (entry == NULL) entry = recycle_address();
 			if (entry == NULL) break;
-			dhcp_data.dp_op = 2; /* reply */
-			dhcp_data.dp_secs = 0;
-			dhcp_data.dp_flags = 0;
-			set_ip(dhcp_data.dp_yiaddr, entry->addr);
-			memcpy(dhcp_data.dp_magic, magic_cookie, 4);
-
-			memset(dhcp_data.dp_options, 0, sizeof(dhcp_data.dp_options));
-
-			fill_options(dhcp_data.dp_options,
-				DHCP_OFFER,
-				config->domain,
-				config->dns,
-				entry->lease,
-				*netif_ip4_addr(netif),
-				config->router,
-				*netif_ip4_netmask(netif));
-
-			pp = pbuf_alloc(PBUF_TRANSPORT, sizeof(dhcp_data), PBUF_POOL);
-			if (pp == NULL) break;
-			memcpy(pp->payload, &dhcp_data, sizeof(dhcp_data));
-			// RFC 2131 compliant destination selection for DHCP OFFER
-			dest_addr = get_dhcp_destination(netif, &dhcp_data, &entry->addr, false);
-			udp_sendto(upcb, pp, &dest_addr, port);
-			pbuf_free(pp);
+			send_reply(upcb, netif, DHCP_OFFER, entry, port);
 			break;
 
 		case DHCP_REQUEST:
-			/* 1. find requested ipaddr in option list */
-			ptr = find_dhcp_option(dhcp_data.dp_options, sizeof(dhcp_data.dp_options), DHCP_IPADDRESS);
-			if (ptr == NULL) break;
-			if (ptr[1] != 4) break;
-			ptr += 2;
+			handle_request(upcb, netif, port);
+			break;
 
-			/* 2. does hw-address registered? */
+		case DHCP_RELEASE:
 			entry = entry_by_mac(dhcp_data.dp_chaddr);
 			if (entry != NULL) free_entry(entry);
-
-			/* 3. find requested ipaddr */
-			entry = entry_by_ip(get_ip(ptr));
-			if (entry == NULL) break;
-			if (!is_vacant(entry)) break;
-
-			/* 4. fill struct fields */
-			memcpy(dhcp_data.dp_yiaddr, ptr, 4);
-			dhcp_data.dp_op = 2; /* reply */
-			dhcp_data.dp_secs = 0;
-			dhcp_data.dp_flags = 0;
-			memcpy(dhcp_data.dp_magic, magic_cookie, 4);
-
-			/* 5. fill options */
-			memset(dhcp_data.dp_options, 0, sizeof(dhcp_data.dp_options));
-
-			fill_options(dhcp_data.dp_options,
-				DHCP_ACK,
-				config->domain,
-				config->dns,
-				entry->lease,
-				*netif_ip4_addr(netif),
-				config->router,
-				*netif_ip4_netmask(netif));
-
-			/* 6. send ACK */
-			pp = pbuf_alloc(PBUF_TRANSPORT, sizeof(dhcp_data), PBUF_POOL);
-			if (pp == NULL) break;
-			memcpy(entry->mac, dhcp_data.dp_chaddr, 6);
-			memcpy(pp->payload, &dhcp_data, sizeof(dhcp_data));
-			// RFC 2131 compliant destination selection for DHCP ACK
-			dest_addr = get_dhcp_destination(netif, &dhcp_data, &entry->addr, false);
-			udp_sendto(upcb, pp, &dest_addr, port);
-			pbuf_free(pp);
 			break;
 
 		default:
-				break;
+			break;
 	}
-	pbuf_free(p);
 }
 
 err_t dhserv_init(const dhcp_config_t *c)

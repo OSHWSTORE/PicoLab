@@ -138,6 +138,7 @@ static void udp_recv_proc(void *arg, struct udp_pcb *upcb, struct pbuf *p, const
 	struct pbuf *out;
 	ip4_addr_t host_addr;
 	dns_answer_t *answer;
+	bool has_answer;
 
 	(void)arg;
 
@@ -150,14 +151,22 @@ static void udp_recv_proc(void *arg, struct udp_pcb *upcb, struct pbuf *p, const
 	if (len < 0) goto error;
 	if (!query_proc(query.name, &host_addr)) goto error;
 
+	/* The names have an IPv4 address only. Other types (AAAA, HTTPS) get an empty answer,
+	   which tells the host at once that there is no such record. */
+	has_answer = (query.type == htons(1) || query.type == htons(255)) && query.Class == htons(1);
+
 	len += sizeof(dns_header_t);
-	out = pbuf_alloc(PBUF_TRANSPORT, len + 16, PBUF_POOL);
+	out = pbuf_alloc(PBUF_TRANSPORT, len + (has_answer ? sizeof(dns_answer_t) : 0), PBUF_POOL);
 	if (out == NULL) goto error;
 
 	memcpy(out->payload, p->payload, len);
 	header = (dns_header_t *)out->payload;
 	header->flags.qr = 1;
-	header->n_record[1] = htons(1);
+	header->n_record[1] = htons(has_answer ? 1 : 0);
+	/* Additional records of the query, such as EDNS options, are not copied */
+	header->n_record[2] = 0;
+	header->n_record[3] = 0;
+	if (!has_answer) goto send;
 	answer = (struct dns_answer *)((uint8_t *)out->payload + len);
 	answer->name = htons(0xC00C);
 	answer->type = htons(1);
@@ -166,6 +175,7 @@ static void udp_recv_proc(void *arg, struct udp_pcb *upcb, struct pbuf *p, const
 	answer->len = htons(4);
 	answer->addr = host_addr.addr;
 
+send:
 	udp_sendto(upcb, out, addr, port);
 	pbuf_free(out);
 

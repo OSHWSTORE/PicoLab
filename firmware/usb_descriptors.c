@@ -48,6 +48,7 @@ enum {
   STRID_SERIAL,
   STRID_INTERFACE,
   STRID_MAC,
+  STRID_DAP,
   STRID_COUNT
 };
 
@@ -57,6 +58,7 @@ enum {
   ITF_NUM_CDC,       // Serial Control Interface
   ITF_NUM_CDC_DATA,  // Serial Data Interface
   ITF_NUM_RESET,     // Picotool reset interface
+  ITF_NUM_DAP,
   ITF_NUM_TOTAL
 };
 
@@ -110,9 +112,22 @@ const uint8_t *tud_descriptor_device_cb(void) {
 //--------------------------------------------------------------------+
 // Configuration Descriptor
 //--------------------------------------------------------------------+
-#define MAIN_CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_RNDIS_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RPI_RESET_DESC_LEN)
-#define ALT_CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_CDC_ECM_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RPI_RESET_DESC_LEN)
-#define NCM_CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_CDC_NCM_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RPI_RESET_DESC_LEN)
+#define MAIN_CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_RNDIS_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RPI_RESET_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
+#define ALT_CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_CDC_ECM_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RPI_RESET_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
+#define NCM_CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_CDC_NCM_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RPI_RESET_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
+
+static const uint8_t dap_hid_report[] = {
+  TUD_HID_REPORT_DESC_GENERIC_INOUT(CFG_TUD_HID_EP_BUFSIZE)
+};
+
+const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance) {
+  (void)instance;
+  return dap_hid_report;
+}
+
+#define PICOLAB_DAP_DESCRIPTOR \
+  TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_DAP, STRID_DAP, HID_ITF_PROTOCOL_NONE, \
+                           sizeof(dap_hid_report), 0x05, 0x85, 64, 1)
 
 #if CFG_TUSB_MCU == OPT_MCU_LPC175X_6X || CFG_TUSB_MCU == OPT_MCU_LPC177X_8X || CFG_TUSB_MCU == OPT_MCU_LPC40XX
 // LPC 17xx and 40xx endpoint type (bulk/interrupt/iso) are fixed by its number
@@ -166,6 +181,7 @@ static uint8_t const rndis_fs_configuration[] = {
   // Interface number, string index, EP notification address and size, EP data address (out, in) and size.
   TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 0, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
   TUD_RPI_RESET_DESCRIPTOR(ITF_NUM_RESET, STRID_INTERFACE),
+  PICOLAB_DAP_DESCRIPTOR,
 };
 
 static const uint8_t ecm_fs_configuration[] = {
@@ -177,6 +193,7 @@ static const uint8_t ecm_fs_configuration[] = {
       ITF_NUM_NET, STRID_INTERFACE, STRID_MAC, EPNUM_NET_NOTIF, 64, EPNUM_NET_OUT, EPNUM_NET_IN,
       64, CFG_TUD_NET_MTU),
   TUD_RPI_RESET_DESCRIPTOR(ITF_NUM_RESET, STRID_INTERFACE),
+  PICOLAB_DAP_DESCRIPTOR,
 };
 
 #if TUD_OPT_HIGH_SPEED
@@ -191,6 +208,7 @@ static uint8_t const rndis_hs_configuration[] = {
   TUD_RNDIS_DESCRIPTOR(
       ITF_NUM_NET, STRID_INTERFACE, EPNUM_NET_NOTIF, 8, EPNUM_NET_OUT, EPNUM_NET_IN, 512),
   TUD_RPI_RESET_DESCRIPTOR(ITF_NUM_RESET, STRID_INTERFACE),
+  PICOLAB_DAP_DESCRIPTOR,
 };
 
 static const uint8_t ecm_hs_configuration[] = {
@@ -202,6 +220,7 @@ static const uint8_t ecm_hs_configuration[] = {
       ITF_NUM_NET, STRID_INTERFACE, STRID_MAC, EPNUM_NET_NOTIF, 64, EPNUM_NET_OUT, EPNUM_NET_IN,
       512, CFG_TUD_NET_MTU),
   TUD_RPI_RESET_DESCRIPTOR(ITF_NUM_RESET, STRID_INTERFACE),
+  PICOLAB_DAP_DESCRIPTOR,
 };
 #endif // highspeed
 
@@ -219,6 +238,7 @@ static uint8_t const ncm_fs_configuration[] = {
   // Interface number, string index, EP notification address and size, EP data address (out, in) and size.
   TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 0, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
   TUD_RPI_RESET_DESCRIPTOR(ITF_NUM_RESET, STRID_INTERFACE),
+  PICOLAB_DAP_DESCRIPTOR,
 };
 
 #if TUD_OPT_HIGH_SPEED
@@ -237,6 +257,7 @@ static uint8_t const ncm_hs_configuration[] = {
   // Interface number, string index, EP notification address and size, EP data address (out, in) and size.
   TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 0, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
   TUD_RPI_RESET_DESCRIPTOR(ITF_NUM_RESET, STRID_INTERFACE),
+  PICOLAB_DAP_DESCRIPTOR,
 };
 #endif // highspeed
 
@@ -472,10 +493,11 @@ usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count) {
 static const char *string_desc_arr[STRID_COUNT] = {
   [STRID_LANGID]       = (const char[]){0x09, 0x04},  // supported language is English (0x0409)
   [STRID_MANUFACTURER] = "TinyUSB",                   // Manufacturer
-  [STRID_PRODUCT]      = "TinyUSB Device",            // Product
+  [STRID_PRODUCT]      = "PicoLab CMSIS-DAP",        // Product
   [STRID_SERIAL]       = NULL,                        // Serials will use unique ID if possible
   [STRID_INTERFACE]    = "TinyUSB Network Interface", // Interface Description
-  [STRID_MAC]          = NULL                         // STRID_MAC index is handled separately
+  [STRID_MAC]          = NULL,                        // STRID_MAC index is handled separately
+  [STRID_DAP]          = "PicoLab CMSIS-DAP",
 };
 
 static uint16_t _desc_str[32 + 1];

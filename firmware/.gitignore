@@ -1,2 +1,7 @@
-build
-!.vscode/*
+# Out-of-source firmware builds
+/build/
+/build-*/
+/build_*/
+/cmake-build-*/
+/compile_commands.json
+/CMakeUserPresets.json

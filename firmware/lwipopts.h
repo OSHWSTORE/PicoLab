@@ -72,6 +72,19 @@
 #define LWIP_HTTPD_CGI                  1
 #define LWIP_HTTPD_SUPPORT_POST         1
 
+// Replies of the agent API are built in memory, see agent_http.c. They are freed after sending,
+// so lwIP has to copy them, unlike the files in flash.
+#define LWIP_HTTPD_CUSTOM_FILES         1
+#define LWIP_HTTPD_FILE_EXTENSION       1
+#define LWIP_HTTPD_POST_MANUAL_WND      1
+#define HTTP_IS_DATA_VOLATILE(hs) \
+    (((hs)->handle && ((hs)->handle->flags & FS_FILE_FLAGS_CUSTOM)) ? TCP_WRITE_FLAG_COPY : 0)
+#define LWIP_HTTPD_SUPPORT_EXTSTATUS    1  // Answer bad requests with an error page instead of only closing
+#define LWIP_HTTPD_REQ_QUEUELEN         20 // Packets the headers of one request may be split into
+#if PICO_RP2350
+#define LWIP_HTTPD_MAX_REQ_LENGTH       2047 // MCP clients send more headers than browsers did before
+#endif
+
 #define LWIP_SINGLE_NETIF               1
 #define LWIP_NETIF_LINK_CALLBACK        1
 
@@ -83,7 +96,11 @@
 #define LWIP_IPV6_MLD                   0
 #define LWIP_IPV6_SEND_ROUTER_SOLICIT   0
 
+#if PICO_RP2350
+#define MEM_SIZE                        (64 * 1024)
+#else
 #define MEM_SIZE                        (32 * 1024)
+#endif
 #define LWIP_HTTPD_LIMIT_SENDING_TO_2MSS 0
 #define LWIP_HTTPD_TCP_NODELAY          1
 #define LWIP_TCP_INITIAL_CWND           (10 * TCP_MSS)

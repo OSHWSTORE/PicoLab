@@ -1,0 +1,316 @@
+Pico.Lab browser automation API
+===============================
+
+Use this document as context when asking an AI to write a Pico.Lab script.
+Write JavaScript for the Pico.Lab Automation window, not Node.js, Python,
+Arduino, or the Pico.Lab serial CLI. Return a script ready to paste into the
+editor. Ask for the target device's wiring, address, and protocol details when
+they are not known; do not guess register addresses or expected responses.
+
+Execution
+---------
+- Scripts run in a browser Web Worker with top-level await available.
+- The provided globals are uart, i2c, spi, gpio, analog, power, dashboard,
+  sleep, every, record, and log. There is no DOM in the worker. Do not use Node.js modules, require, import, or export.
+- Await every asynchronous API call. Unawaited calls at the end of a script
+  stop the run with an error. Use log(...) to display output; console output is
+  not shown in the Automation output panel.
+- In the editor, click the swatch before a CSS hexadecimal or single-line
+  RGB/HSL literal in a string or comment to choose from 18 presets or open the
+  built-in RGB sliders or hex input. It changes the RGB components and preserves existing
+  transparency; it may rewrite the notation.
+- A thrown error ends the run and stops any repeating schedule. Use normal
+  JavaScript conditions, loops, try/catch, and throw for test logic.
+- Only run trusted scripts. They have the browser page's origin permissions and
+  may send commands that change connected hardware.
+- Tasks run only while the browser page and Automation window remain open.
+  Stopping cannot undo commands already sent. For scheduling, use the window
+  controls: "Once after delay" runs once; "Repeat after delay" starts the next
+  run only after the previous run finishes and the delay has elapsed. For steady
+  sampling inside one run, use every(...).
+- Safe stop: with "If stopped early..." selected (the default), pressing Stop, a
+  script error, closing the page, or losing the connection sets every pin the
+  script drove (mode "out" or "pwm", or a write) to input, and turns ADJ off if
+  the script changed any power setting. A script that finishes normally keeps
+  its outputs as they are. The device does this itself about 6 seconds after a
+  page crashes or loses its connection. It does not undo anything else, such as
+  bytes already sent or settings of a connected device.
+- A run that holds interfaces stops with an error if the connection is lost for
+  about 6 seconds.
+- Interfaces the script calls are selected under Reserve automatically. Select
+  one by hand only if the script reaches it another way, such as through a
+  variable. An API call to an unselected interface fails. Selected interfaces are held
+  for the whole run or schedule, including waits; manual actions and command
+  slots for those interfaces cannot run at the same time. GPIO is reserved as a group, not per pin.
+- Automation in another tab or browser cannot start while it needs an interface
+  that is already held. This covers automation only: manual controls in other
+  tabs, direct requests, and the serial CLI can still use the hardware.
+  Avoid using them on the same hardware while automation is running. GPIO pins
+  can share physical pins or PWM slices with other interfaces; these separate
+  reservations do not detect such hardware conflicts. Stopping a
+  task cannot retract UART bytes already queued to the device.
+- Commands from other websites are refused. Requests made by a browser need the
+  X-PicoLab header, which the Pico.Lab page sends itself; opening a command URL
+  in the address bar is refused. Programs such as curl do not need it.
+- Up to four live connections can receive data concurrently. Slow connections may
+  disconnect and reconnect; a page joining a logic capture waits for the next
+  complete capture. All pages still share hardware configuration.
+
+UART
+----
+await uart.setup(baud)
+  Set UART baud, an integer from 300 to 2000000. Returns nothing.
+
+await uart.write(text)
+  Send 1 to 512 bytes of UTF-8 text. Returns nothing. Include any desired line
+  ending explicitly, for example "AT\r\n". A busy or full transmit buffer is
+  reported as an error. Acceptance does not confirm delivery to the target.
+  A failed request may already have transmitted some bytes. The firmware limit
+  for other UART POST requests is 2047 bytes.
+
+const reply = await uart.exchange(text, expected, timeoutMs = 2000)
+  Send UTF-8 text and wait up to 1 to 60000 ms for the nonempty expected string
+  in subsequent UART receive events. Returns the received text as a string.
+  Throws on timeout. UART is a shared stream: unrelated traffic can match, and
+  the returned text can contain extra data. This is not a binary protocol API.
+  Text received before the call is discarded.
+
+const text = await uart.read(timeoutMs = 1000)
+  Return all text received and not yet read. If there is none, wait for the next
+  text up to the timeout and return "" if nothing arrives. Text may stop in the
+  middle of a line.
+const line = await uart.readUntil(expected, timeoutMs = 2000)
+  Return text up to and including the expected string, e.g. "\n". Text after it
+  is kept for the next read. Throws on timeout; the text received stays unread.
+await uart.clear()
+  Discard text received and not yet read.
+  Received text is kept from the start of the run, up to the latest 65536
+  characters. Only one UART read can wait at a time. Timeouts are 1 to 60000 ms.
+
+I2C
+---
+await i2c.setup(baud)
+  Set I2C bus speed in Hz, an integer from 5000 to 1000000. Returns nothing.
+  The default is 100000 Hz if this browser has not configured the bus.
+
+const addresses = await i2c.scan()
+  Return an array of numeric 7-bit device addresses. Valid addresses for
+  transfers are integers from 0x08 to 0x77.
+
+const bytesWritten = await i2c.write(address, hex)
+const hexReply = await i2c.read(address, length)
+const hexReply = await i2c.writeRead(address, hex, length)
+  hex is a string containing up to 128 complete hex byte pairs, optionally
+  separated by spaces, e.g. "00 FF". writeRead requires at least one TX byte.
+  length is an integer from 1 to 128 bytes. Read results are uppercase hex
+  strings, not arrays or numbers. writeRead sends TX followed by a repeated
+  start and then reads under the same I2C transaction.
+
+SPI
+---
+await spi.setup(baud)
+  Set SPI clock in Hz, an integer from 5000 to 10000000. Returns nothing.
+  The default is 1000000 Hz if this browser has not configured the bus.
+
+const bytesWritten = await spi.write(hex)
+const hexReply = await spi.read(length, pad = 0)
+const hexReply = await spi.writeRead(hex, length, pad = 0)
+  hex is a string containing up to 128 complete hex byte pairs. length is an
+  integer from 0 to 128 bytes. pad is an integer byte from 0 to 255 sent during
+  reads. The result is an uppercase hex string. writeRead sends TX, then reads
+  while chip select remains asserted; it is not a simultaneous full-duplex
+  exchange. The firmware's default SPI chip-select pin is used.
+
+GPIO
+----
+Pins are strings "D1" through "D8", as labelled in the GPIO window, not raw
+RP GPIO numbers. Reserve GPIO before calling any of these functions.
+
+await gpio.mode(pin, mode)
+  Set mode to "in", "out", or "pwm". Changing to PWM resets its duty to 0.
+await gpio.write(pin, level)
+  Set output level to numeric 0 or 1. Set the mode to "out" first.
+await gpio.pull(pin, pull)
+  Set input pull to "up" or "hi-z". Set the mode to "in" first.
+await gpio.pwm(pin, frequency, duty)
+  Enter PWM mode and set integer frequency (1 to 1000000 Hz) and duty
+  (0 to 100 percent). The hardware clamps achievable frequency, and pins on
+  the same PWM slice share frequency. Check the board's pin mapping.
+await gpio.drive(pin, milliamps)
+  Set drive strength to 2, 4, 8, or 12 mA.
+const level = await gpio.read(pin)
+  Return numeric 0 or 1 from live telemetry (about 100 frames per second).
+  After a gpio call that changes a pin, it waits for telemetry taken after the
+  change, so no sleep is needed. Throws if telemetry is unavailable or older
+  than 1.5 seconds. It is too slow to catch short pulses.
+
+The SWD debug probe can reserve D7 and D8; rejected commands throw. Manual
+GPIO controls are disabled during a GPIO reservation. Afterwards, reselect a
+mode in each affected card before controlling the pin.
+
+Analog
+------
+const volts = await analog.read(channel)
+  Return the voltage of "A1" to "A4" from live telemetry, in V. Boards with fewer
+  analog inputs throw for the missing ones. No reservation is needed. Throws if
+  telemetry is unavailable or older than 1.5 seconds, or while the oscilloscope
+  or logic analyzer is capturing, because readings pause then.
+
+Power
+-----
+Only the adjustable output can be controlled. It is available on Pico.Lab
+boards with an adjustable rail; fixed 5 V and 3.3 V outputs are not switched
+by these APIs. Reserve Power before calling any of these functions. All power
+calls require recent telemetry so stale board capability data is not trusted.
+
+await power.setEnabled(enabled)
+  Enable or disable ADJ; enabled must be true or false.
+await power.setVoltage(volts)
+  Set ADJ to 0.8 to 5.0 V in 0.01 V increments.
+await power.setCurrentLimit(milliamps)
+  Set ADJ current limit to 50 to 500 mA in 50 mA increments.
+const sample = await power.read()
+  Return latest measurements as {current5v, current3v3, currentAdj,
+  voltageAdj}; currents are in mA and voltageAdj is in V. Throws if telemetry
+  is unavailable or older than 1.5 seconds, or while the oscilloscope or logic
+  analyzer is capturing. After a power call it waits for newer telemetry, but
+  the output itself needs time to settle; use sleep(500) after a change.
+  Measurements do not report the configured setpoints or enabled state.
+
+Confirm wiring, target voltage and current before enabling power. A successful
+regulator write does not verify physical output; use measurements and suitable
+external protection. Safe stop turns ADJ off; it does not restore prior settings.
+If regulator communication fails, the device can report its state and affected
+settings as unknown. Recovery can also fail; check the physical output. When enable state
+is unknown, the next toggle requests OFF. Reported settings are last acknowledged
+commands, not regulator readback; external changes can make them inaccurate.
+
+Floating dashboards
+-------------------
+const panel = await dashboard.create(options)
+await panel.update(value)
+await panel.close()
+
+All three calls are asynchronous and must be awaited. No hardware reservation
+is needed for dashboards, but reading a device still requires its reservation.
+Each dashboard is a draggable window. Up to 12 can be open at once.
+Its title-bar pin toggles on-top within this Pico.Lab page, not over other
+browser tabs or applications. Multiple pinned dashboards can be focused normally.
+
+Options:
+  id       Required string, 1-40 letters, digits, "_" or "-". Reusing an open
+           id returns that window rather than creating another. This is useful
+           when a scheduled script starts again.
+  title    Window title (string, at most 100 characters; defaults to id).
+  type     "value" (default), "gauge", "chart", or "custom".
+  unit     Unit label (string, at most 30 characters; defaults to "").
+  width, height  Initial window dimensions in pixels, integers from 160 to 2000.
+           The viewport may reduce these. User resizing/position is preserved
+           on repeated create with the same options.
+  pinned   Boolean, initially pin this window on top (default false). Clicking
+           its pin overrides this state; repeated create with the same options
+           preserves the user's choice. Changing the option applies the new value.
+  resizable Boolean (default true). false disables manual resizing and uses the
+           specified width and height. On a smaller viewport it may shrink to
+           fit; the specified size is restored when space is available.
+  min, max Finite gauge limits (defaults 0 and 100; min must be below max).
+           Values outside this range are displayed but the bar is clamped.
+  decimals Optional integer 0-6 for built-in numeric displays.
+  html     HTML markup for type "custom" (required, at most 16000 characters).
+  css      CSS for any type (optional, at most 16000 characters).
+
+"value" accepts a finite number, boolean, null, or string up to 2000 characters.
+"gauge" and "chart" accept finite numbers only. The chart autoscales and retains
+the latest 120 samples. "custom" accepts an object mapping field names to these
+scalar values. All matching elements marked data-field="name" are updated as
+text, not HTML. Unknown fields and invalid data cause an error.
+
+For custom layouts, HTML and CSS are inserted into a shadow root so their styles
+do not leak into the app. CSS can also override built-in styles using .dashboard,
+.value-line, .value, .unit, .meter, .meter-fill, .range, .plot and .plot-line,
+or set --dashboard-accent on :host. Custom HTML is trusted code, not a security
+sandbox; event handlers and external resources can execute or load. Put logic
+in the automation script, not <script> tags in the HTML. Never interpolate
+untrusted device data into html or css; pass it to update instead.
+
+Offline fonts available in dashboard CSS:
+  "DSEG7 Classic"  Seven-segment digits; letters are segment approximations.
+  "DSEG14 Classic" Fourteen-segment digits and Latin letters.
+  "Roboto Mono"    Monospaced Latin text and common symbols.
+Use font-weight: 400; unsupported characters use the CSS fallback. These fonts
+are distributed under SIL Open Font License 1.1, not public domain. The full
+notices are available in dseg-license.txt and roboto-mono-license.txt. Font
+files load from the device, without an external font service.
+DSEG7 includes extra default line spacing to avoid stale segments when digits
+change. If setting an explicit line-height, use at least 1.2 for similar spacing.
+
+Example:
+const panel = await dashboard.create({
+    id: 'meter', title: 'Voltage', type: 'value', unit: 'V',
+    css: '.value { font-family: "DSEG7 Classic", monospace; font-weight: 400; }'
+});
+await panel.update(3.3);
+
+Dashboards retain their last values after a run finishes or is stopped. They
+remain until individually closed or the Automation window/page closes, and
+are not restored after page reload. Changing options for an existing id resets
+its content and chart history. Closing a dashboard manually makes its current
+handle invalid; a later update fails and stops a repeating schedule unless the
+script catches the error. A subsequent create with that id opens it again.
+
+Example: run without hardware; use Repeat after delay to see history accumulate:
+
+const panel = await dashboard.create({
+    id: 'demo', title: 'Simulated level', type: 'chart', unit: '%'
+});
+await panel.update(Math.round(Math.random() * 100));
+
+Fixed-size centered value with initial page-local pin:
+
+const panel = await dashboard.create({
+    id: 'compact', title: 'Reading', type: 'value', unit: 'V',
+    width: 260, height: 160, pinned: true, resizable: false,
+    css: '.dashboard { align-items: center; justify-content: center; text-align: center; }'
+});
+await panel.update(3.3);
+
+Custom layout with multiple values:
+
+const panel = await dashboard.create({
+    id: 'custom', title: 'Measurements', type: 'custom',
+    html: '<div>Voltage: <b data-field="voltage">--</b> V</div>' +
+          '<div>Current: <b data-field="current">--</b> mA</div>',
+    css: '.dashboard { gap: 12px; } b { color: #34c759; font-size: 24px; }'
+});
+const sample = await power.read(); // Reserve Power; latest telemetry, not an instant sample.
+await panel.update({ voltage: sample.voltageAdj, current: sample.currentAdj });
+
+Utilities
+---------
+await sleep(milliseconds)
+  Wait in the worker. Use finite, nonnegative durations.
+await every(milliseconds, callback)
+  Run callback now and then at a steady interval, waiting for it to finish each
+  time. Late intervals are skipped, not run in a burst. Return false from the
+  callback to stop. Await calls inside it: every(1000, async () => { ... }).
+record(values)
+  Add a row of named values, e.g. record({ voltage: 3.3, pass: true }). "Download
+  data" saves all rows as CSV with the time of each. Rows are kept until the next
+  Run or Schedule, up to 100000. This function is synchronous.
+log(...values)
+  Append values to the Automation output panel. Plain objects and arrays are
+  formatted as JSON. This function is synchronous. At most 500 lines per second
+  are shown; use record for larger amounts of data.
+
+Example: check an I2C device
+----------------------------
+await i2c.setup(100000);
+const addresses = await i2c.scan();
+log('Detected addresses:', addresses);
+if (!addresses.includes(0x3C)) {
+    throw new Error('Expected I2C device at 0x3C was not found');
+}
+log('PASS');
+
+Replace 0x3C with the actual address. This is an example, not a claim about a
+specific connected device.

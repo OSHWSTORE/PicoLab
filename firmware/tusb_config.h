@@ -148,6 +148,8 @@ extern "C" {
 
 // Enable 1 CDC interface
 #define CFG_TUD_CDC               1
+#define CFG_TUD_HID               1
+#define CFG_TUD_HID_EP_BUFSIZE    64
 
 // FIFO size of CDC TX and RX
 #define CFG_TUD_CDC_RX_BUFSIZE    256

@@ -93,6 +93,22 @@ void __tusb_irq_path_func(hw_endpoint_reset_transfer)(struct hw_endpoint* ep) {
   ep->user_buf = 0;
 }
 
+// PicoLab: number of stale device buffers recovered instead of panicking
+volatile uint32_t rp2040_usb_stale_recoveries;
+
+// A previous transfer left its buffer armed after the stack considered it finished, e.g. the
+// host gave up on a request and sent a new SETUP while the device was busy. Abort it so the
+// new transfer can start.
+static void __tusb_irq_path_func(hw_endpoint_abort_stale)(struct hw_endpoint* ep) {
+  uint32_t const abort_mask = 1u << (2 * tu_edpt_number(ep->ep_addr) + (tu_edpt_dir(ep->ep_addr) == TUSB_DIR_OUT ? 1 : 0));
+  usb_hw_set->abort = abort_mask;
+  while ((usb_hw->abort_done & abort_mask) != abort_mask) {}
+  *ep->buffer_control = 0;
+  usb_hw_clear->abort_done = abort_mask;
+  usb_hw_clear->abort = abort_mask;
+  rp2040_usb_stale_recoveries++;
+}
+
 void __tusb_irq_path_func(_hw_endpoint_buffer_control_update32)(struct hw_endpoint* ep, uint32_t and_mask,
                                                                uint32_t or_mask) {
   uint32_t value = 0;
@@ -105,7 +121,10 @@ void __tusb_irq_path_func(_hw_endpoint_buffer_control_update32)(struct hw_endpoi
     value |= or_mask;
     if (or_mask & USB_BUF_CTRL_AVAIL) {
       if (*ep->buffer_control & USB_BUF_CTRL_AVAIL) {
-        panic("ep %02X was already available", ep->ep_addr);
+        if (is_host_mode() || rp2040_chip_version() < 2) {
+          panic("ep %02X was already available", ep->ep_addr);
+        }
+        hw_endpoint_abort_stale(ep);
       }
       *ep->buffer_control = value & ~USB_BUF_CTRL_AVAIL;
       // 4.1.2.5.1 Con-current access: 12 cycles (should be good for 48*12Mhz = 576Mhz) after write to buffer control

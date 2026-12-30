@@ -11,6 +11,8 @@ let evtSource = null;
 // Live telemetry gets updated by the SSE event listeners.
 // Format: analog voltages, digital pin states, and power supply info.
 const LiveTelemetry = { A: {}, D: {}, PSU: { i5: 0, i3: 0, ip: 0, vp: 0 } };
+const knownPowerSettings = { enabled: true, setVoltage: 1.1, setLimit: 500 };
+const gpioAutomationChanged = new Set();
 const TELEMETRY_HEX_FRAME_LEN = 36;
 const ANALOG_CHANNEL_COUNT = 4;
 const DIGITAL_CHANNEL_COUNT = 8;
@@ -31,7 +33,9 @@ const APP_TITLES = Object.freeze({
     settings: 'System Settings',
     about: 'About',
     i2c: 'I2C Master',
-    spi: 'SPI Master'
+    spi: 'SPI Master',
+    automation: 'Automation',
+    agents: 'AI Agents'
 });
 
 // Default dimensions and constraints for UI windows
@@ -48,12 +52,14 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     terminal: { width: '540px', height: '400px', minwidth: 540, minheight: 250, class: ['no-full'] },
     about: { width: '600px', height: '670px', minwidth: 600, minheight: 670, class: ['no-full', 'no-resize', 'no-max'] },
     logger: { width: '800px', height: '600px', minwidth: 600, minheight: 560, class: ['no-full'] },
-    settings: { width: '400px', height: '370px', minwidth: 640, minheight: 360, class: ['no-full', 'no-resize'] },
-    scope: { width: '820px', height: '550px', minwidth: 820, minheight: 500, class: ['no-full'] },
-    logic: { width: '800px', height: '530px', minwidth: 760, minheight: 450, class: ['no-full'] },
+    settings: { width: '460px', height: '740px', minwidth: 420, minheight: 360, class: ['no-full'] },
+    scope: { width: '768px', height: '550px', minwidth: 768, minheight: 500, class: ['no-full'] },
+    logic: { width: '800px', height: '500px', minwidth: 760, minheight: 450, class: ['no-full'] },
     power: { width: '760px', height: '540px', minwidth: 680, minheight: 460, class: ['no-full'] },
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
-    spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] }
+    spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
+    automation: { width: '800px', height: '600px', minwidth: 650, minheight: 460, class: ['no-full'] },
+    agents: { width: '620px', height: '460px', minwidth: 420, minheight: 300, class: ['no-full'] }
 });
 
 const UI_SETTINGS_STORAGE_KEY = 'picolab-ui-settings';
@@ -111,10 +117,116 @@ applyUiSettings();
 // If we don't hear from the Pico in 1.5s, we show "Disconnected"
 const statusDot = document.querySelector('#connection-status .status-dot');
 const statusText = document.querySelector('#connection-status .status-text');
+const resourceStatus = document.getElementById('resource-status');
 let connectionWatchdog = null;
+let resourceWatchdog = null;
 let initialLoadComplete = false;
+let lastMainTelemetryTime = 0;
+// Analog and power readings do not change while the scope or logic analyzer uses the ADC
+let captureActive = false;
+// The device only accepts commands from a browser with this header, which other websites cannot send
+const DEVICE_HEADERS = Object.freeze({ 'X-PicoLab': '1' });
 const WATCHDOG_TIMEOUT_MS = 1500;
 const LOCAL_DEV_DISMISS_MS = 50;
+
+// Follows what AI agents do. The board sends a summary every second; the list is only fetched
+// while its window is open and something changed.
+const AgentMonitor = (() => {
+    const chip = document.getElementById('agent-chip');
+    const chipText = chip.querySelector('.agent-chip-text');
+    const chipStop = chip.querySelector('.agent-chip-stop');
+    const RECENT_S = 60;
+    const POWER_BIT = 8;
+    let watching = false;
+    let fetching = false;
+    let fetchedChanges = null;
+    let wanted = false; // What the user asked for last
+
+    const monitor = {
+        summary: null,
+        activity: null, // Newest first
+        receivedAt: 0,
+        failure: '',
+
+        outputNames() {
+            const outputs = monitor.summary ? monitor.summary.outputs : 0;
+            const names = Array.from({ length: 8 }, (_, i) => `D${i + 1}`).filter((_, i) => outputs & (1 << i));
+            return outputs & (1 << POWER_BIT) ? [...names, 'ADJ'] : names;
+        },
+
+        update(summary) {
+            monitor.summary = summary;
+            const outputs = monitor.outputNames();
+            if (summary.stopped === wanted && !(wanted && outputs.length)) monitor.failure = '';
+            const recent = summary.idle_s >= 0 && summary.idle_s < RECENT_S;
+            chip.hidden = !summary.stopped && !outputs.length && !recent;
+            chip.classList.toggle('stopped', summary.stopped);
+            chip.classList.toggle('outputs', !summary.stopped && outputs.length > 0);
+            const text = summary.stopped ? 'AI agents stopped' : outputs.length ? `AI agent: ${outputs.join(', ')} on` : 'AI agent active';
+            if (chipText.textContent !== text) chipText.textContent = text;
+            chipStop.hidden = summary.stopped && !outputs.length;
+            if (watching) refresh();
+            window.dispatchEvent(new CustomEvent('pico-agents-update'));
+        },
+
+        reconnected() { fetchedChanges = null; }, // The board may have restarted
+
+        watch(on) {
+            watching = on;
+            if (on) refresh();
+        },
+
+        async stop(stopped) {
+            wanted = stopped;
+            monitor.failure = '';
+            try {
+                show(await request('stop', { stopped }));
+            } catch (error) {
+                monitor.failure = error.message;
+                fetchedChanges = null;
+            }
+            window.dispatchEvent(new CustomEvent('pico-agents-update'));
+        }
+    };
+
+    async function request(tool, body) {
+        const response = await fetch(`/api/v1/${tool}`, { method: 'POST', headers: DEVICE_HEADERS, body: JSON.stringify(body) });
+        const reply = await response.json();
+        if (!reply.ok) throw new Error(reply.error?.message || 'Pico.Lab refused the request');
+        return reply;
+    }
+
+    function show(reply) {
+        monitor.activity = reply.activity;
+        monitor.receivedAt = Date.now();
+        if (monitor.summary) monitor.summary.stopped = reply.stopped;
+    }
+
+    async function refresh() {
+        if (fetching || !monitor.summary || fetchedChanges === monitor.summary.changes) return;
+        fetching = true;
+        const { changes } = monitor.summary;
+        try {
+            show(await request('activity', {}));
+            fetchedChanges = changes;
+        } catch (error) {
+            // The board may be busy with other requests; the next summary tries again
+            console.warn('Agent activity', error);
+        }
+        fetching = false;
+        window.dispatchEvent(new CustomEvent('pico-agents-update'));
+    }
+
+    const open = () => document.querySelector('.launcher[data-app="agents"]').click();
+    chip.querySelector('.agent-chip-open').addEventListener('click', open);
+    chipStop.addEventListener('click', async () => {
+        chipStop.disabled = true;
+        await monitor.stop(true);
+        chipStop.disabled = false;
+        if (monitor.failure) open(); // It shows what went wrong
+    });
+    return monitor;
+})();
 
 function parseJsonSafe(text, contextLabel) {
     try {
@@ -132,10 +244,6 @@ function setCardDotState(card, isHigh) {
     dot.style.boxShadow = isHigh ? '0 0 5px #00ff00' : 'none';
 }
 
-function sendGet(path) {
-    return fetch(path).catch(err => console.error('API Error:', err));
-}
-
 function dismissLoadingScreen() {
     if (!initialLoadComplete) {
         const loader = document.getElementById('loading-screen');
@@ -144,18 +252,19 @@ function dismissLoadingScreen() {
     }
 }
 
-// Local dev environment: auto-dismiss the loading screen and load dummy capture data
-if (window.location.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(window.location.hostname)) {
+// Auto-dismiss loading screen for local dev environments
+if (window.location.protocol === 'file:' || window.location.hostname === 'localhost') {
     setTimeout(dismissLoadingScreen, LOCAL_DEV_DISMISS_MS);
-    const demoScript = document.createElement('script');
-    demoScript.src = 'demo.js';
-    document.head.appendChild(demoScript);
 }
 
 function updateConnectionStatus(isConnected) {
     statusDot.classList.toggle('green', isConnected);
     statusText.textContent = isConnected ? 'Connected' : 'Disconnected';
     statusText.style.color = isConnected ? '#ffffff' : '#a0a0ab';
+    if (!isConnected) {
+        clearTimeout(resourceWatchdog);
+        resourceStatus.textContent = 'Heap -- · CPU0 loop --';
+    }
 }
 
 // Resets the disconnect timer every time data arrives
@@ -167,14 +276,68 @@ function feedWatchdog() {
 
 // API commands
 
-function sendPinCommand(pinName, state) {
-    const pinNum = parseInt(pinName.replace('D', '')) - 1;
-    sendGet(`/toggle?pin=${pinNum}&state=${state}`);
+function updateKnownPowerSetting(key, value) {
+    knownPowerSettings[key] = value;
+    window.dispatchEvent(new Event('pico-power-setting-change'));
 }
 
-function sendConfigCommand(pinName, param, value) {
+function markGpioAutomationChange(pin) {
+    gpioAutomationChanged.add(pin);
+    window.dispatchEvent(new Event('pico-gpio-automation-change'));
+}
+
+async function deviceControlRequest(url) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+        const response = await fetch(url, { headers: DEVICE_HEADERS, signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result = await response.json();
+        if (result.error) throw new Error(result.error);
+        if (result.status !== 'ok') throw new Error('Invalid device response');
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+const gpioManualOwner = { label: 'GPIO manual control' };
+let gpioManualQueue = Promise.resolve();
+let gpioManualPending = 0;
+let gpioManualFailed = false;
+
+function queueGpioCommand(url, containerDOM) {
+    const conflict = portLocks.acquire(['gpio'], gpioManualOwner);
+    if (conflict) {
+        containerDOM.querySelector('.gpio-status').textContent = portConflictMessage(conflict);
+        return;
+    }
+    if (!gpioManualPending) gpioManualFailed = false;
+    gpioManualPending++;
+    gpioManualQueue = gpioManualQueue.then(() => {
+        if (!gpioManualFailed) return deviceControlRequest(url);
+    }).catch(error => {
+        gpioManualFailed = true;
+        const index = new URLSearchParams(url.split('?')[1]).get('pin');
+        const card = containerDOM.querySelector(`#card-D${Number(index) + 1}`);
+        if (card) {
+            card.dataset.stale = 'true';
+            gpioAutomationChanged.add(card.dataset.pin);
+        }
+        window.dispatchEvent(new Event('pico-gpio-automation-change'));
+        containerDOM.querySelector('.gpio-status').textContent = `GPIO command failed; queued commands canceled: ${error.message}`;
+    }).finally(() => {
+        if (!--gpioManualPending) portLocks.release(gpioManualOwner);
+    });
+}
+
+function sendPinCommand(pinName, state, containerDOM) {
     const pinNum = parseInt(pinName.replace('D', '')) - 1;
-    sendGet(`/config?pin=${pinNum}&${param}=${value}`);
+    queueGpioCommand(`/toggle?pin=${pinNum}&state=${state}`, containerDOM);
+}
+
+function sendConfigCommand(pinName, param, value, containerDOM) {
+    const pinNum = parseInt(pinName.replace('D', '')) - 1;
+    queueGpioCommand(`/config?pin=${pinNum}&${param}=${value}`, containerDOM);
 }
 
 function getWindowLayout(appType) {
@@ -184,7 +347,7 @@ function getWindowLayout(appType) {
 /* Parse hex telemetry frame (36 chars).
    Contains 4x analog, 4x PSU currents, 1x PSU voltage, 8x digital states. */
 function parseMainTelemetryFrame(hexStr) {
-    if (hexStr.length !== TELEMETRY_HEX_FRAME_LEN) return false;
+    if (hexStr.length !== TELEMETRY_HEX_FRAME_LEN || !/^[0-9a-f]+$/i.test(hexStr)) return false;
 
     for (let i = 0; i < ANALOG_CHANNEL_COUNT; i++) {
         const rawA = parseInt(hexStr.substring(i * 4, (i * 4) + 4), 16);
@@ -221,7 +384,8 @@ function initTelemetry() {
     evtSource = new EventSource(sseUrl);
 
     evtSource.onopen = function() {
-        fetch('/system?cmd=about').catch(() => {});
+        AgentMonitor.reconnected();
+        fetch('/system?cmd=about', { headers: DEVICE_HEADERS }).catch(() => {});
     };
     
     evtSource.onmessage = function(event) {
@@ -230,6 +394,7 @@ function initTelemetry() {
         
         if (!parseMainTelemetryFrame(event.data)) return;
 
+        lastMainTelemetryTime = Date.now();
         window.dispatchEvent(new CustomEvent('pico-telemetry-update', { detail: LiveTelemetry }));
     };
 
@@ -238,6 +403,16 @@ function initTelemetry() {
         const data = parseJsonSafe(event.data, 'UART');
         if (!data) return;
         window.dispatchEvent(new CustomEvent('pico-uart-rx', { detail: data.text }));
+    });
+
+    evtSource.addEventListener('resources', event => {
+        const data = parseJsonSafe(event.data, 'Resources');
+        if (!data || !Number.isFinite(data.heap_free) || !Number.isFinite(data.loop_pct)) return;
+        captureActive = !!data.capturing;
+        if (data.agents) AgentMonitor.update(data.agents);
+        resourceStatus.textContent = `Heap ${(data.heap_free / 1024).toFixed(1)} KB · CPU0 loop ${data.loop_pct}%`;
+        clearTimeout(resourceWatchdog);
+        resourceWatchdog = setTimeout(() => { resourceStatus.textContent = 'Heap -- · CPU0 loop --'; }, 4000);
     });
 
     // Buffer fragmented logic-analyzer chunks.
@@ -274,6 +449,9 @@ function initTelemetry() {
     });
 
     evtSource.onerror = function() {
+        lastMainTelemetryTime = 0;
+        busConfiguredBaud.i2c = null;
+        busConfiguredBaud.spi = null;
         dismissLoadingScreen();
         updateConnectionStatus(false);
     };
@@ -284,6 +462,11 @@ function initTelemetry() {
         if (typeof data.adc_fs === 'number' && Number.isFinite(data.adc_fs)) ADC_REF_V = data.adc_fs;
         if (typeof data.adc_ch === 'number' && Number.isFinite(data.adc_ch)) ADC_CHANNELS = data.adc_ch;
         HAS_ADJ_RAIL = !!data.has_adj;
+        if (HAS_ADJ_RAIL && typeof data.power_known === 'number') {
+            updateKnownPowerSetting('enabled', data.power_known ? !!data.power_enabled : null);
+            updateKnownPowerSetting('setVoltage', data.power_mv_known ? data.power_mv / 1000 : null);
+            updateKnownPowerSetting('setLimit', data.power_ma_known ? data.power_ma : null);
+        }
 
         // Hide and disable A4 in the oscilloscope and logger
         if (ADC_CHANNELS < 4) {
@@ -373,7 +556,9 @@ const APP_INITIALIZERS = Object.freeze({
     logic: initLogicAnalyzer,
     power: initPowerSupply,
     i2c: initI2CMaster,
-    spi: initSPIMaster
+    spi: initSPIMaster,
+    automation: initAutomation,
+    agents: initAgentsWindow
 });
 
 const launchers = document.querySelectorAll('.launcher');
@@ -445,7 +630,7 @@ launchers.forEach(button => {
         windowContent.removeAttribute('id');
 
         const initializer = APP_INITIALIZERS[appType];
-        if (initializer) initializer(windowContent);
+        const lifecycle = initializer ? initializer(windowContent) : null;
 
         const tbItem = getOrCreateTaskbarItem(appType);
         const layout = getWindowLayout(appType);
@@ -454,7 +639,8 @@ launchers.forEach(button => {
             title: APP_TITLES[appType],
             mount: windowContent,
             width: layout.width,
-            height: layout.height,
+            // Not taller than the page below the top bar, so everything stays reachable
+            height: Math.max(layout.minheight, Math.min(parseInt(layout.height, 10), window.innerHeight - 40)),
             minwidth: layout.minwidth,
             minheight: layout.minheight,
             x: "center", y: "center", top: 30,
@@ -475,6 +661,9 @@ launchers.forEach(button => {
                 tbItem.classList.remove('active'); 
             },
             onclose: function() {
+                if (lifecycle && lifecycle.beforeClose &&
+                    !lifecycle.beforeClose(() => openWindows[appType]?.close())) return true;
+                if (lifecycle && lifecycle.dispose) lifecycle.dispose();
                 openWindows[appType] = null;
                 tbItem.remove(); 
                 return false; 
@@ -507,16 +696,26 @@ function initUartTerminal(containerDOM) {
     const clearBtn = containerDOM.querySelector(".clear-btn");
     const baudRateSelect = containerDOM.querySelector(".baud-rate");
     const lineEndingSelect = containerDOM.querySelector(".line-ending");
+    const portStatus = containerDOM.querySelector('.port-status');
+    const baudValues = Array.from(baudRateSelect.options, option => option.value);
+    const endingValues = Array.from(lineEndingSelect.options, option => option.value);
     let currentRxNode = null;
+    const ansi = createUartAnsiParser();
 
-    function applyBaudRate() {
-        const baud = baudRateSelect.value;
-        fetch(`/uart?action=setup&baud=${baud}`)
-            .catch(err => console.error("UART baud rate error:", err));
+    async function setupBaud(baud) {
+        await deviceControlRequest(`/uart?action=setup&baud=${baud}`);
     }
 
-    baudRateSelect.addEventListener("change", applyBaudRate);
-    applyBaudRate();
+    async function manual(action) {
+        try {
+            await withPortLock('uart', 'UART manual control', action);
+            portStatus.textContent = '';
+        } catch (error) {
+            portStatus.textContent = error.message;
+        }
+    }
+
+    baudRateSelect.addEventListener("change", () => { manual(() => setupBaud(baudRateSelect.value)); });
 
     function appendToTerminal(text, type = 'rx') {
         if (type === 'tx') {
@@ -527,63 +726,162 @@ function initUartTerminal(containerDOM) {
             currentRxNode = null; 
         } else {
             // Group received lines into the same div if they come in rapid succession.
-            const parts = text.replace(/\r/g, '').split('\n');
-            for (let i = 0; i < parts.length; i++) {
-                if (!currentRxNode) {
-                    currentRxNode = document.createElement('div');
-                    currentRxNode.className = 'log-rx';
-                    currentRxNode.style.whiteSpace = 'pre-wrap'; 
-                    outputContent.appendChild(currentRxNode);
+            for (const segment of ansi.write(text)) {
+                const parts = segment.text.split('\n');
+                for (let i = 0; i < parts.length; i++) {
+                    if (!currentRxNode) {
+                        currentRxNode = document.createElement('div');
+                        currentRxNode.className = 'log-rx';
+                        currentRxNode.style.whiteSpace = 'pre-wrap';
+                        outputContent.appendChild(currentRxNode);
+                    }
+                    if (parts[i]) {
+                        const span = document.createElement('span');
+                        span.textContent = parts[i];
+                        const { color, backgroundColor, bold, underline, inverse } = segment.style;
+                        if (inverse) {
+                            span.style.color = backgroundColor || 'var(--term-panel-color)';
+                            span.style.backgroundColor = color || 'var(--term-text-rx)';
+                        } else {
+                            if (color) span.style.color = color;
+                            if (backgroundColor) span.style.backgroundColor = backgroundColor;
+                        }
+                        if (bold) span.style.fontWeight = 'bold';
+                        if (underline) span.style.textDecoration = 'underline';
+                        currentRxNode.appendChild(span);
+                    }
+                    if (i < parts.length - 1) currentRxNode = null;
                 }
-                currentRxNode.textContent += parts[i];
-                if (i < parts.length - 1) currentRxNode = null;
             }
         }
         outputContent.scrollTop = outputContent.scrollHeight;
     }
 
-    window.addEventListener('pico-uart-rx', (e) => {
+    const onUartRx = (e) => {
         if (document.body.contains(containerDOM)) {
             appendToTerminal(e.detail, 'rx');
         }
+    };
+    window.addEventListener('pico-uart-rx', onUartRx);
+
+    function validCommand(command) {
+        return command && typeof command.text === 'string' && command.text.length > 0 &&
+            baudValues.includes(command.baud) && endingValues.includes(command.ending);
+    }
+
+    function currentCommand() {
+        const command = { text: cmdInput.value, baud: baudRateSelect.value, ending: lineEndingSelect.value };
+        if (!validCommand(command)) {
+            portStatus.textContent = 'Enter a command before saving or sending.';
+            return null;
+        }
+        return command;
+    }
+
+    async function sendCommand(command) {
+        if (!validCommand(command)) throw new Error('Invalid saved UART command');
+        let payload = command.text;
+        if (command.ending === 'nl') payload += '\n';
+        else if (command.ending === 'cr') payload += '\r';
+        else if (command.ending === 'both') payload += '\r\n';
+        await setupBaud(command.baud);
+        try {
+            const response = await fetch('/uart_tx', { method: 'POST', headers: DEVICE_HEADERS, body: payload });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const result = await response.json();
+            if (result.error) throw new Error(result.error);
+            if (result.status !== 'ok') throw new Error('Invalid device response');
+        } catch (error) {
+            throw new Error(`UART send failed; some or all bytes may have been sent. Check before retrying: ${error.message}`);
+        }
+        appendToTerminal(command.text, 'tx');
+    }
+
+    const slotControls = initCommandSlots(containerDOM, 'uart', {
+        getCurrent: currentCommand,
+        getParentWindow: () => openWindows.terminal,
+        loadCommand(command) {
+            cmdInput.value = command.text;
+            baudRateSelect.value = command.baud;
+            lineEndingSelect.value = command.ending;
+            if (!portLocks.owner('uart') || portLocks.owner('uart').kind !== 'automation') portStatus.textContent = '';
+        },
+        isValid: validCommand,
+        send: sendCommand,
+        summarize: command => `${command.text} (${command.baud} baud, ${command.ending})`,
+        preview: command => command.text
     });
 
     cmdInput.addEventListener("keypress", (e) => {
-        if (e.key === "Enter" && cmdInput.value) {
-            const rawText = cmdInput.value;
-            appendToTerminal(rawText, 'tx');
-            cmdInput.value = '';
-
-            let payload = rawText;
-            const ending = lineEndingSelect.value;
-            if (ending === 'nl') payload += '\n';
-            else if (ending === 'cr') payload += '\r';
-            else if (ending === 'both') payload += '\r\n';
-
-            fetch('/uart_tx', { method: 'POST', body: payload }).catch(err => console.error("UART Tx Error:", err));
-        }
+        if (e.key !== "Enter") return;
+        const command = currentCommand();
+        if (command) manual(async () => {
+            await sendCommand(command);
+            if (cmdInput.value === command.text) cmdInput.value = '';
+        });
     });
 
     clearBtn.addEventListener("click", () => {
         outputContent.innerHTML = '';
         currentRxNode = null;
+        ansi.reset();
     });
+
+    if (!portLocks.owner('uart')) manual(() => setupBaud(baudRateSelect.value));
+    return {
+        beforeClose: slotControls.beforeClose,
+        dispose() {
+            slotControls.dispose();
+            window.removeEventListener('pico-uart-rx', onUartRx);
+        }
+    };
 }
 
 // GPIO control - the main pin controller
 // Build interactive cards for each pin with mode/state/PWM controls
 let draggedCard = null;
+const cancelPinPwm = new WeakMap();
 
 function initPinControl(containerDOM) {
     const pinSelectBtns = containerDOM.querySelectorAll(".pin-select-btn");
     const pinGrid = containerDOM.querySelector(".pin-grid");
     const template = document.getElementById("pin-card-template");
     const activePins = new Map(); 
+    const status = containerDOM.querySelector('.gpio-status');
+
+    function updateControls() {
+        const owner = portLocks.owner('gpio');
+        const blocked = owner && owner.kind === 'automation';
+        if (blocked) {
+            activePins.forEach((card, pin) => {
+                card.dataset.stale = 'true';
+                gpioAutomationChanged.add(pin);
+                const cancel = cancelPinPwm.get(card);
+                if (cancel) cancel();
+            });
+            status.textContent = 'GPIO is reserved by Automation. Stop that task before changing pins.';
+        } else if (activePins.size && Array.from(activePins.values()).some(card => card.dataset.stale === 'true')) {
+            status.textContent = 'GPIO settings may have changed. Select a mode again before using a pin.';
+        } else if (status.textContent.startsWith('GPIO is reserved') || status.textContent.startsWith('GPIO settings may')) {
+            status.textContent = '';
+        }
+        pinSelectBtns.forEach(button => { button.disabled = !!blocked; });
+        activePins.forEach(card => {
+            card.querySelectorAll('.mode-btn').forEach(button => { button.disabled = !!blocked; });
+            card.querySelectorAll('.sub-btn, .pwm-slider, .settings-menu select, .settings-menu input').forEach(control => {
+                control.disabled = !!blocked || card.dataset.stale === 'true';
+            });
+        });
+    }
+    window.addEventListener('pico-port-lock-change', updateControls);
+    window.addEventListener('pico-gpio-automation-change', updateControls);
 
     pinSelectBtns.forEach(btn => {
         btn.addEventListener("click", () => {
             const pinName = btn.getAttribute("data-pin");
             if (activePins.has(pinName)) {
+                const cancel = cancelPinPwm.get(activePins.get(pinName));
+                if (cancel) cancel();
                 activePins.get(pinName).remove();
                 activePins.delete(pinName);
                 btn.classList.remove("active");
@@ -593,6 +891,7 @@ function initPinControl(containerDOM) {
                 activePins.set(pinName, newCard);
                 btn.classList.add("active");
             }
+            updateControls();
         });
     });
 
@@ -601,6 +900,17 @@ function initPinControl(containerDOM) {
     const d2Btn = containerDOM.querySelector('.pin-select-btn[data-pin="D2"]');
     if (d1Btn) d1Btn.click();
     if (d2Btn) d2Btn.click();
+    updateControls();
+    return {
+        dispose() {
+            activePins.forEach(card => {
+                const cancel = cancelPinPwm.get(card);
+                if (cancel) cancel();
+            });
+            window.removeEventListener('pico-port-lock-change', updateControls);
+            window.removeEventListener('pico-gpio-automation-change', updateControls);
+        }
+    };
 }
 
 function buildPinCard(pinName, cardTemplate, containerDOM) {
@@ -609,6 +919,10 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
     
     cardElement.id = `card-${pinName}`;
     cardElement.setAttribute("data-pin", pinName);
+    const owner = portLocks.owner('gpio');
+    const stale = gpioAutomationChanged.has(pinName) || (owner && owner.kind === 'automation');
+    if (stale) gpioAutomationChanged.add(pinName);
+    cardElement.dataset.stale = stale ? 'true' : 'false';
     cardElement.querySelector(".pin-name").textContent = pinName;
     cardElement.querySelector(".card-title").value = `Digital Pin ${pinName}`;
 
@@ -625,6 +939,11 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
     modeButtons.forEach(button => {
         button.addEventListener("click", (e) => {
             const targetMode = e.currentTarget.getAttribute("data-mode");
+            cardElement.dataset.stale = 'false';
+            gpioAutomationChanged.delete(pinName);
+            cardElement.querySelectorAll('.sub-btn, .pwm-slider, .settings-menu select, .settings-menu input').forEach(control => {
+                control.disabled = false;
+            });
             modeButtons.forEach(btn => btn.classList.remove("active"));
             e.currentTarget.classList.add("active");
 
@@ -633,7 +952,7 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
             const targetRow = cardElement.querySelector(`.row-${targetMode}`);
             if (targetRow) targetRow.classList.remove("hidden");
 
-            sendConfigCommand(pinName, "mode", targetMode);
+            sendConfigCommand(pinName, "mode", targetMode, containerDOM);
 
             if (targetMode === "out") {
                 const lowBtn = Array.from(cardElement.querySelectorAll('.row-out .sub-btn')).find(b => b.textContent === 'LOW');
@@ -647,7 +966,7 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
                 if (pwmSlider && pwmValueText) {
                     pwmSlider.value = 0;
                     pwmValueText.textContent = "0%";
-                    sendConfigCommand(pinName, "pwm_duty", 0);
+                    sendConfigCommand(pinName, "pwm_duty", 0, containerDOM);
                 }                
                 const dot = cardElement.querySelector('.status-dot');
                 if (dot) {
@@ -660,13 +979,13 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
 
     // Default state
     const initialHizBtn = Array.from(cardElement.querySelectorAll('.row-in .sub-btn')).find(b => b.textContent === 'High-Z');
-    if (initialHizBtn) initialHizBtn.click();
+    if (initialHizBtn && cardElement.dataset.stale !== 'true') initialHizBtn.click();
 
     // Drive and PWM settings
     const driveSelect = cardElement.querySelector(".settings-menu select");
     const freqInput = cardElement.querySelector(".settings-menu input[type='number']");
-    if (driveSelect) driveSelect.addEventListener("change", (e) => sendConfigCommand(pinName, "drive", parseInt(e.target.value)));
-    if (freqInput) freqInput.addEventListener("change", (e) => sendConfigCommand(pinName, "pwm_freq", e.target.value));
+    if (driveSelect) driveSelect.addEventListener("change", (e) => sendConfigCommand(pinName, "drive", parseInt(e.target.value), containerDOM));
+    if (freqInput) freqInput.addEventListener("change", (e) => sendConfigCommand(pinName, "pwm_freq", e.target.value, containerDOM));
 
     // Sub-buttons (HIGH/LOW/PULL)
     cardElement.querySelectorAll(".sub-btn").forEach(button => {
@@ -679,11 +998,11 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
             const btnText = e.currentTarget.textContent.trim();
             
             if (currentMode === "out") {
-                sendPinCommand(pinName, btnText === "HIGH" ? 1 : 0);
+                sendPinCommand(pinName, btnText === "HIGH" ? 1 : 0, containerDOM);
             } else if (currentMode === "in") {
                 let pullState = "hi-z";
                 if (btnText === "Pull-Up") pullState = "up";
-                sendConfigCommand(pinName, "pull", pullState);
+                sendConfigCommand(pinName, "pull", pullState, containerDOM);
             }
         });
     });
@@ -693,6 +1012,11 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
     const pwmValueText = cardElement.querySelector(".pwm-text");
     let pwmThrottleTimer = null;
     let pendingPwmValue = null;
+    cancelPinPwm.set(cardElement, () => {
+        clearTimeout(pwmThrottleTimer);
+        pwmThrottleTimer = null;
+        pendingPwmValue = null;
+    });
 
     pwmSlider.addEventListener("input", (e) => {
         const val = e.currentTarget.value;
@@ -710,14 +1034,14 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
         
         // Rate-limit PWM command burst to prevent flooding the server
         if (!pwmThrottleTimer) {
-            sendConfigCommand(pinName, "pwm_duty", val);
+            sendConfigCommand(pinName, "pwm_duty", val, containerDOM);
             pendingPwmValue = null;
             pwmThrottleTimer = setTimeout(() => {
                 pwmThrottleTimer = null;
-                if (pendingPwmValue !== null) {
-                    sendConfigCommand(pinName, "pwm_duty", pendingPwmValue);
-                    pendingPwmValue = null;
+                if (pendingPwmValue !== null && cardElement.dataset.stale !== 'true' && containerDOM.contains(cardElement)) {
+                    sendConfigCommand(pinName, "pwm_duty", pendingPwmValue, containerDOM);
                 }
+                pendingPwmValue = null;
             }, 100); 
         }
     });
@@ -727,7 +1051,7 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
             clearTimeout(pwmThrottleTimer);
             pwmThrottleTimer = null;
         }
-        sendConfigCommand(pinName, "pwm_duty", e.currentTarget.value);
+        sendConfigCommand(pinName, "pwm_duty", e.currentTarget.value, containerDOM);
         pendingPwmValue = null;
     });
 
@@ -800,7 +1124,7 @@ function bindSystemCommand(buttonId, confirmMessage, command, onSuccess) {
 
     button.addEventListener('click', () => {
         if (!confirm(confirmMessage)) return;
-        fetch(`/system?cmd=${command}`)
+        fetch(`/system?cmd=${command}`, { headers: DEVICE_HEADERS })
             .then(onSuccess)
             .catch((err) => console.error(err));
     });
@@ -827,7 +1151,7 @@ bindSystemCommand(
 
 function initAboutWindow(containerDOM) {
     containerDOM.querySelector('.info-ip').textContent = host.replace(/\[|\]/g, '');
-    fetch('/system?cmd=about').catch(err => console.error("Failed to request sysinfo:", err));
+    fetch('/system?cmd=about', { headers: DEVICE_HEADERS }).catch(err => console.error("Failed to request sysinfo:", err));
 
     // Determine the correct pinout image based on hardware and load it once
     const pinoutImg = containerDOM.querySelector('#about-pinout-img');
@@ -906,22 +1230,170 @@ function initSystemSettings(containerDOM) {
     }
 
     syncControls();
+    initAgentSettings(containerDOM.querySelector('.agent-settings'));
+}
+
+function describeAge(milliseconds) {
+    const seconds = Math.max(0, Math.round(milliseconds / 1000));
+    if (seconds < 60) return `${seconds} s ago`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+    return `${Math.floor(seconds / 3600)} h ago`;
+}
+
+// Window that lists what AI agents did, with a button that stops them
+function initAgentsWindow(containerDOM) {
+    const state = containerDOM.querySelector('.agents-state');
+    const detail = containerDOM.querySelector('.agents-detail');
+    const toggle = containerDOM.querySelector('.agents-toggle');
+    const error = containerDOM.querySelector('.agents-error');
+    const list = containerDOM.querySelector('.agents-list');
+    let shown = null;
+
+    // Arguments come from an agent, so they are only ever shown as text
+    function element(tag, className, text) {
+        const node = document.createElement(tag);
+        node.className = className;
+        node.textContent = text;
+        return node;
+    }
+
+    function describe(entry) {
+        const content = document.createElement('div');
+        let title = entry.tool;
+        if (entry.by === 'user') title = entry.tool === 'stop' ? 'Stopped agents' : 'Allowed agents';
+        else if (entry.switched_off) title = `Switched off ${entry.switched_off.join(', ')}`;
+        else if (!title) title = 'Could not switch ADJ off, trying again';
+        content.append(element('strong', '', title));
+        if (entry.count) content.append(` × ${entry.count}`);
+        if (entry.arguments && entry.arguments !== '{}') content.append(element('span', 'agents-arguments', entry.arguments + (entry.cut ? '…' : '')));
+        if (entry.error && entry.tool) content.append(element('span', 'agents-failed', entry.error.replaceAll('_', ' ')));
+        return content;
+    }
+
+    function render() {
+        const { summary, activity, receivedAt, failure } = AgentMonitor;
+        error.hidden = !failure;
+        error.textContent = failure;
+        toggle.disabled = !summary;
+        if (!summary) {
+            state.textContent = 'Waiting for Pico.Lab…';
+            return;
+        }
+        const outputs = AgentMonitor.outputNames();
+        state.textContent = summary.stopped ? 'Agents are stopped' : outputs.length ? `Switched on by agents: ${outputs.join(', ')}` : 'No outputs switched on by agents';
+        detail.textContent = summary.idle_s < 0 ? 'No agent has called since the board started' : `Last call ${describeAge(summary.idle_s * 1000)}`;
+        toggle.textContent = summary.stopped ? 'Allow agents' : 'Stop agents';
+        toggle.classList.toggle('allow', summary.stopped);
+        if (activity && activity !== shown) {
+            shown = activity;
+            list.replaceChildren(...activity.map(entry => {
+                const row = document.createElement('div');
+                row.className = 'agents-entry';
+                const by = { mcp: 'MCP', http: 'HTTP', user: 'User', board: 'Board' }[entry.by] || entry.by;
+                row.append(element('time', '', ''), element('span', 'agents-by', by), describe(entry));
+                return row;
+            }));
+            if (!activity.length) list.append(element('div', 'agents-empty', 'Nothing yet. System Settings → AI agents shows how to connect one.'));
+        }
+        list.querySelectorAll('time').forEach((node, i) => {
+            node.textContent = describeAge(activity[i].seconds_ago * 1000 + Date.now() - receivedAt);
+        });
+    }
+
+    toggle.addEventListener('click', async () => {
+        toggle.disabled = true;
+        await AgentMonitor.stop(!AgentMonitor.summary.stopped);
+        render();
+    });
+    window.addEventListener('pico-agents-update', render);
+    render();
+    AgentMonitor.watch(true);
+    return {
+        dispose() {
+            window.removeEventListener('pico-agents-update', render);
+            AgentMonitor.watch(false);
+        }
+    };
+}
+
+// Limits for AI agents. They are kept on the device and apply to the MCP server and /api/v1.
+function initAgentSettings(form) {
+    const voltage = form.querySelector('.agent-max-voltage');
+    const current = form.querySelector('.agent-max-current');
+    const autoOff = form.querySelector('.agent-auto-off');
+    const status = form.querySelector('.agent-status');
+    const save = form.querySelector('.agent-save');
+    const pinBoxes = Array.from({ length: 8 }, (_, i) => {
+        const label = document.createElement('label');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = `D${i + 1}`;
+        label.append(box, box.value);
+        form.querySelector('.agent-pins').append(label);
+        return box;
+    });
+    let hasSupply = true;
+
+    form.querySelector('.agent-address').textContent = `${location.origin}/mcp`;
+    form.querySelector('.agent-command').textContent = `claude mcp add --transport http picolab ${location.origin}/mcp`;
+
+    async function request(url, options = {}) {
+        const response = await fetch(url, { ...options, headers: DEVICE_HEADERS });
+        const reply = await response.json();
+        if (!reply.ok) throw new Error(reply.error?.message || 'Pico.Lab refused the request');
+        return reply.limits;
+    }
+
+    function show(limits) {
+        hasSupply = limits.max_voltage !== undefined;
+        form.querySelectorAll('.agent-power-row').forEach(row => { row.hidden = !hasSupply; });
+        voltage.disabled = current.disabled = !hasSupply;
+        if (hasSupply) {
+            voltage.value = limits.max_voltage.toFixed(2);
+            current.value = limits.max_current_ma;
+        }
+        autoOff.value = limits.auto_off_minutes;
+        pinBoxes.forEach(box => { box.checked = limits.allowed_pins.includes(box.value); });
+    }
+
+    form.addEventListener('input', () => { status.textContent = 'Not saved yet'; });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const limits = { allowed_pins: pinBoxes.filter(box => box.checked).map(box => box.value), auto_off_minutes: Number(autoOff.value) };
+        if (hasSupply) Object.assign(limits, { max_voltage: Number(voltage.value), max_current_ma: Number(current.value) });
+        save.disabled = true;
+        try {
+            show(await request('/api/v1/limits', { method: 'POST', body: JSON.stringify(limits) }));
+            status.textContent = 'Saved on the device';
+        } catch (error) {
+            status.textContent = `Not saved: ${error.message}`;
+        }
+        save.disabled = false;
+    });
+
+    request('/api/v1/get_state').then(limits => {
+        show(limits);
+        save.disabled = false;
+    }).catch(error => { status.textContent = `Could not load: ${error.message}`; });
 }
 
 // Power supply monitoring and control
 // Displays current draw on each rail and lets you configure the adjustable rail
 function initPowerSupply(containerDOM) {
-    const adjVoltageMin = 0.5;
-    let adjVoltageMax = 5.0;
+    const adjVoltageMin = 0.8;
+    const adjVoltageMax = 5.0;
+    let adjVoltageChartMax = 5.0;
 
     const controls = {
         five: containerDOM.querySelector('.power-control-card[data-output="5v"] .power-toggle'),
         three: containerDOM.querySelector('.power-control-card[data-output="3v3"] .power-toggle'),
         adj: containerDOM.querySelector('.power-control-card[data-output="adj"] .power-toggle')
     };
+    const powerStatus = containerDOM.querySelector('.power-status');
 
     const voltageInput = containerDOM.querySelector('.power-voltage-input');
     const currentLimitInput = containerDOM.querySelector('.power-current-limit-input');
+    const adjustStepButtons = containerDOM.querySelectorAll('.power-adjust-step');
     const currentCanvas = containerDOM.querySelector('.power-current-canvas');
     const voltageCanvas = containerDOM.querySelector('.power-voltage-canvas');
     const currentCtx = currentCanvas.getContext('2d');
@@ -933,7 +1405,7 @@ function initPowerSupply(containerDOM) {
         outputs: {
             five: { enabled: true, current: 0 },
             three: { enabled: true, current: 0 },
-            adj: { enabled: true, current: 0, voltage: 0, setVoltage: 1.1, setLimit: 500 }
+            adj: { ...knownPowerSettings, current: 0, voltage: 0 }
         },
         history: [],
         startTime: Date.now()
@@ -959,15 +1431,26 @@ function initPowerSupply(containerDOM) {
     }
 
     function updateControlState() {
-        const controlsEnabled = HAS_ADJ_RAIL;
+        const owner = portLocks.owner('power');
+        const controlsEnabled = HAS_ADJ_RAIL && !owner;
+        if (owner && owner.kind === 'automation') {
+            powerStatus.textContent = 'Power is reserved by Automation. Stop that task before changing settings.';
+        } else if (powerStatus.textContent.startsWith('Power is reserved')) {
+            powerStatus.textContent = '';
+        }
+        if (!owner && State.outputs.adj.enabled === null && !powerStatus.textContent.startsWith('Power command failed')) {
+            powerStatus.textContent = 'Power output state unknown. Check the physical output before continuing.';
+        } else if (State.outputs.adj.enabled !== null && powerStatus.textContent.startsWith('Power output state unknown')) {
+            powerStatus.textContent = '';
+        }
 
         Object.entries(controls).forEach(([key, button]) => {
             if (!button) return;
             const isOn = State.outputs[key].enabled;
             
             button.classList.toggle('active', isOn);
-            button.classList.toggle('inactive', !isOn);
-            button.textContent = isOn ? 'ON' : 'OFF';
+            button.classList.toggle('inactive', isOn === false);
+            button.textContent = isOn === null ? 'UNKNOWN' : isOn ? 'ON' : 'OFF';
             
             if (key === 'five' || key === 'three') {
                 button.disabled = true;
@@ -978,6 +1461,9 @@ function initPowerSupply(containerDOM) {
 
         if (voltageInput) voltageInput.disabled = !controlsEnabled;
         if (currentLimitInput) currentLimitInput.disabled = !controlsEnabled;
+        adjustStepButtons.forEach(button => {
+            button.disabled = !controlsEnabled;
+        });
     }
 
     function recordSample() {
@@ -1131,7 +1617,7 @@ function initPowerSupply(containerDOM) {
 
         drawChart(voltageCtx, voltageCanvas, {
             placeholder: 'Waiting for ADJ voltage',
-            maxValue: adjVoltageMax,
+            maxValue: adjVoltageChartMax,
             precision: 1,
             unit: 'V',
             series: [
@@ -1150,7 +1636,7 @@ function initPowerSupply(containerDOM) {
         State.outputs.five.current = clamp(psu.i5 || 0, 0, 500);
         State.outputs.three.current = clamp(psu.i3 || 0, 0, 500);
         State.outputs.adj.current = clamp(psu.ip || 0, 0, 500);
-        State.outputs.adj.voltage = clamp((psu.vp || 0) / 1000, 0, adjVoltageMax);
+        State.outputs.adj.voltage = clamp((psu.vp || 0) / 1000, 0, adjVoltageChartMax);
 
         const now = Date.now();
         if (now - lastDigitUpdateMs > 300) {
@@ -1164,16 +1650,29 @@ function initPowerSupply(containerDOM) {
         render();
     }
 
+    async function manualPower(parameter, key, value) {
+        let sent = false;
+        try {
+            await withPortLock('power', 'Power manual control', async () => {
+                sent = true;
+                await deviceControlRequest(`/power?output=adj&${parameter}`);
+                updateKnownPowerSetting(key, value);
+            });
+            if (!portLocks.owner('power')) powerStatus.textContent = '';
+        } catch (error) {
+            if (sent) updateKnownPowerSetting(key, null);
+            powerStatus.textContent = `Power command failed: ${error.message}`;
+            syncPowerSettings();
+        }
+    }
+
     Object.values(controls).forEach(toggle => {
         if (!toggle) return;
         toggle.addEventListener('click', () => {
             const output = toggle.dataset.output || toggle.closest('.power-control-card').dataset.output;
-            const key = output === '3v3' ? 'three' : output === 'adj' ? 'adj' : 'five';
-            State.outputs[key].enabled = !State.outputs[key].enabled;
-            
-            updateControlState();
-            render();
-            fetch(`/power?output=${output}&state=${State.outputs[key].enabled ? 1 : 0}`).catch(() => {});
+            if (output !== 'adj') return;
+            const enabled = State.outputs.adj.enabled === null ? false : !State.outputs.adj.enabled;
+            manualPower(`state=${enabled ? 1 : 0}`, 'enabled', enabled);
         });
     });
 
@@ -1183,16 +1682,38 @@ function initPowerSupply(containerDOM) {
         if (!Number.isFinite(parsed)) return;
         
         if (key === 'setVoltage') {
-            State.outputs.adj[key] = clamp(parsed, adjVoltageMin, adjVoltageMax);
-            input.value = formatter(State.outputs.adj[key]);
-            fetch(`/power?output=adj&voltage=${input.value}`).catch(() => {});
+            const value = clamp(parsed, adjVoltageMin, adjVoltageMax);
+            input.value = formatter(value);
+            manualPower(`voltage=${input.value}`, key, Number(input.value));
         } else {
             const quantized = Math.round(parsed / 50) * 50;
-            State.outputs.adj[key] = clamp(quantized, 50, 500);
-            input.value = formatter(State.outputs.adj[key]);
-            fetch(`/power?output=adj&limit=${input.value}`).catch(() => {});
+            const value = clamp(quantized, 50, 500);
+            input.value = formatter(value);
+            manualPower(`limit=${input.value}`, key, value);
         }
         render();
+    }
+
+    function stepAdjValue(input, key, direction, formatter) {
+        if (!input || input.disabled) return;
+
+        const parsed = parseFloat(input.value);
+        const current = Number.isFinite(parsed) ? parsed : State.outputs.adj[key];
+        if (current === null) {
+            powerStatus.textContent = 'Setting is unknown. Enter a value explicitly.';
+            return;
+        }
+        const step = Number(input.step);
+        const precision = (input.step.split('.')[1] || '').length;
+        const next = clamp(
+            Number((current + direction * step).toFixed(precision)),
+            Number(input.min),
+            Number(input.max)
+        );
+
+        if (next === current) return;
+        input.value = String(next);
+        commitAdjValue(input, key, formatter);
     }
 
     if (voltageInput) {
@@ -1208,6 +1729,19 @@ function initPowerSupply(containerDOM) {
             commitAdjValue(currentLimitInput, 'setLimit', value => value.toFixed(0));
         });
     }
+
+    adjustStepButtons.forEach(button => {
+        button.addEventListener('click', () => {
+            const isVoltage = button.dataset.target === 'voltage';
+            const input = isVoltage ? voltageInput : currentLimitInput;
+            const key = isVoltage ? 'setVoltage' : 'setLimit';
+            const formatter = isVoltage
+                ? value => value.toFixed(2)
+                : value => value.toFixed(0);
+
+            stepAdjValue(input, key, Number(button.dataset.direction), formatter);
+        });
+    });
 
     if (currentCanvas && currentCanvas.parentElement) {
         new ResizeObserver(() => {
@@ -1225,33 +1759,43 @@ function initPowerSupply(containerDOM) {
         }).observe(voltageCanvas.parentElement);
     }
 
-    updateControlState();
+    function syncPowerSettings() {
+        Object.assign(State.outputs.adj, knownPowerSettings);
+        if (voltageInput) voltageInput.value = knownPowerSettings.setVoltage === null ? '' : knownPowerSettings.setVoltage.toFixed(2);
+        if (currentLimitInput) currentLimitInput.value = knownPowerSettings.setLimit === null ? '' : String(knownPowerSettings.setLimit);
+        updateControlState();
+        render();
+    }
+
+    syncPowerSettings();
     render();
     applyTelemetry();
 
-    window.addEventListener('pico-telemetry-update', () => {
+    const onTelemetry = () => {
         applyTelemetry();
-    });
+    };
 
-    window.addEventListener('pico-sysinfo', (e) => {
+    const onSysinfo = (e) => {
         const info = e.detail || {};
         const fs = Number(info.adc_fs);
         if (Number.isFinite(fs) && fs > 0) {
-            adjVoltageMax = fs;
-            if (voltageInput) {
-                voltageInput.min = String(adjVoltageMin);
-                voltageInput.max = String(adjVoltageMax);
-                const currentValue = parseFloat(voltageInput.value);
-                if (currentValue < adjVoltageMin) {
-                    voltageInput.value = adjVoltageMin.toFixed(2);
-                } else if (currentValue > adjVoltageMax) {
-                    voltageInput.value = adjVoltageMax.toFixed(2);
-                }
-            }
+            adjVoltageChartMax = fs;
         }
         updateControlState();
         render();
-    });
+    };
+    window.addEventListener('pico-telemetry-update', onTelemetry);
+    window.addEventListener('pico-sysinfo', onSysinfo);
+    window.addEventListener('pico-port-lock-change', updateControlState);
+    window.addEventListener('pico-power-setting-change', syncPowerSettings);
+    return {
+        dispose() {
+            window.removeEventListener('pico-telemetry-update', onTelemetry);
+            window.removeEventListener('pico-sysinfo', onSysinfo);
+            window.removeEventListener('pico-port-lock-change', updateControlState);
+            window.removeEventListener('pico-power-setting-change', syncPowerSettings);
+        }
+    };
 }
 
 // Data logger - record and export analog/digital waveforms
@@ -1289,11 +1833,12 @@ function initLogger(containerDOM) {
         pinBtns: containerDOM.querySelectorAll('.pin-select-btn')
     };
 
-    new ResizeObserver(() => {
+    const resizeObserver = new ResizeObserver(() => {
         canvas.width = canvas.parentElement.clientWidth;
         canvas.height = canvas.parentElement.clientHeight;
         requestAnimationFrame(render);
-    }).observe(canvas.parentElement);
+    });
+    resizeObserver.observe(canvas.parentElement);
 
     const iconPlay = '<svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> <span>Run</span>';
     const iconStop = '<svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M6 6h12v12H6z"/></svg> <span>Stop</span>';
@@ -1325,6 +1870,7 @@ function initLogger(containerDOM) {
     });
 
     elements.btnClear.addEventListener('click', () => {
+        if (State.dataStore.length && !confirm('Clear all recorded data? Export it first if you need to keep it.')) return;
         State.dataStore = []; 
         State.startTime = Date.now(); 
         State.pauseTime = null; 
@@ -1342,17 +1888,20 @@ function initLogger(containerDOM) {
         
         const takeSample = () => {
             const timestamp = Date.now() - State.startTime;
+            const connected = lastMainTelemetryTime > 0 && Date.now() - lastMainTelemetryTime <= WATCHDOG_TIMEOUT_MS;
             const entry = {
                 time: timestamp,
-                A: { ...LiveTelemetry.A },
-                P: HAS_ADJ_RAIL ? {
+                connected,
+                A: connected ? { ...LiveTelemetry.A } : {},
+                P: connected && HAS_ADJ_RAIL ? {
                     I5: LiveTelemetry.PSU.i5,
                     I3: LiveTelemetry.PSU.i3,
                     IA: LiveTelemetry.PSU.ip,
                     VA: LiveTelemetry.PSU.vp / 1000
                 } : {},
-                D: { ...LiveTelemetry.D }
+                D: connected ? { ...LiveTelemetry.D } : {}
             };
+            for (let i = ADC_CHANNELS; i < ANALOG_CHANNEL_COUNT; i++) delete entry.A[`A${i + 1}`];
             State.dataStore.push(entry);
             
             // Auto-scroll the view to follow new samples
@@ -1490,15 +2039,21 @@ function initLogger(containerDOM) {
                     ctx.strokeStyle = Config.colors[pin]; 
                     ctx.lineWidth = 1.5;
                     
-                    State.dataStore.forEach((d, i) => {
+                    let previous = null;
+                    State.dataStore.forEach(d => {
                         const x = Config.margin.left + (d.time - State.view.minTime) * State.view.timeScale;
+                        if (d.D[pin] === undefined) {
+                            previous = null;
+                            return;
+                        }
                         const y = d.D[pin] === 1 ? highY : baseY;
-                        if (i === 0) {
+                        if (previous === null) {
                             ctx.moveTo(x, y);
                         } else { 
-                            ctx.lineTo(x, State.dataStore[i-1].D[pin] === 1 ? highY : baseY); 
+                            ctx.lineTo(x, previous === 1 ? highY : baseY);
                             ctx.lineTo(x, y); 
                         }
+                        previous = d.D[pin];
                     });
                     ctx.stroke();
                 });
@@ -1511,17 +2066,23 @@ function initLogger(containerDOM) {
                     ctx.strokeStyle = Config.colors[pin]; 
                     ctx.lineWidth = 1.5;
                     
-                    State.dataStore.forEach((d, i) => {
+                    let hasPrevious = false;
+                    State.dataStore.forEach(d => {
                         const x = Config.margin.left + (d.time - State.view.minTime) * State.view.timeScale;
                         const isPowerChannel = active.P.includes(pin);
                         const isCurrentChannel = isPowerChannel && pin !== 'VA';
                         const val = isPowerChannel ? d.P[pin] : d.A[pin];
+                        if (!Number.isFinite(val)) {
+                            hasPrevious = false;
+                            return;
+                        }
                         const maxValue = isCurrentChannel ? currentMax : voltageMax;
-                        const clamped = Math.max(0, Math.min(maxValue, val || 0));
+                        const clamped = Math.max(0, Math.min(maxValue, val));
                         const y = analogStartY + analogAreaH - (clamped / maxValue) * analogAreaH * State.view.voltScale;
                         
-                        if (i === 0) ctx.moveTo(x, y); 
+                        if (!hasPrevious) ctx.moveTo(x, y);
                         else ctx.lineTo(x, y);
+                        hasPrevious = true;
                     });
                     ctx.stroke();
                 });
@@ -1574,22 +2135,22 @@ function initLogger(containerDOM) {
         let yOffset = Config.margin.top + 22;
         active.A.forEach(pin => {
             ctx.fillStyle = Config.colors[pin];
-            const val = pt.A[pin] !== undefined ? pt.A[pin] : 0;
-            ctx.fillText(`${pin}: ${val.toFixed(2)}V`, boxX + 8, yOffset);
+            const val = pt.A[pin];
+            ctx.fillText(`${pin}: ${Number.isFinite(val) ? val.toFixed(2) + 'V' : 'N/A'}`, boxX + 8, yOffset);
             yOffset += 14;
         });
         active.P.forEach(pin => {
             ctx.fillStyle = Config.colors[pin];
-            const val = pt.P[pin] !== undefined ? pt.P[pin] : 0;
+            const val = pt.P[pin];
             const unit = pin === 'VA' ? 'V' : 'mA';
             const precision = pin === 'VA' ? 3 : 0;
-            ctx.fillText(`${pin}: ${val.toFixed(precision)}${unit}`, boxX + 8, yOffset);
+            ctx.fillText(`${pin}: ${Number.isFinite(val) ? val.toFixed(precision) + unit : 'N/A'}`, boxX + 8, yOffset);
             yOffset += 14;
         });
         active.D.forEach(pin => {
             ctx.fillStyle = Config.colors[pin];
-            const val = pt.D[pin] !== undefined ? pt.D[pin] : 0;
-            ctx.fillText(`${pin}: ${val}`, boxX + 8, yOffset);
+            const val = pt.D[pin];
+            ctx.fillText(`${pin}: ${val === undefined ? 'N/A' : val}`, boxX + 8, yOffset);
             yOffset += 14;
         });
     }
@@ -1600,10 +2161,11 @@ function initLogger(containerDOM) {
         canvas.style.cursor = 'grabbing'; 
     });
     
-    window.addEventListener('mouseup', () => { 
+    const onMouseUp = () => {
         State.interaction.isDragging = false; 
         canvas.style.cursor = 'crosshair'; 
-    });
+    };
+    window.addEventListener('mouseup', onMouseUp);
     
     canvas.addEventListener('mousemove', e => {
         const rect = canvas.getBoundingClientRect();
@@ -1645,12 +2207,13 @@ function initLogger(containerDOM) {
         // Build CSV with all recorded channels
         const headers = ["Time(s)","A1(V)","A2(V)","A3(V)","A4(V)"];
         if (HAS_ADJ_RAIL) headers.push("I5V0(mA)","I3V3(mA)","IADJ(mA)","VADJ(V)");
-        headers.push("D1","D2","D3","D4","D5","D6","D7","D8");
+        headers.push("D1","D2","D3","D4","D5","D6","D7","D8", "Status");
         let csv = headers.join(delimiter) + "\n";
         State.dataStore.forEach(d => {
-            const row = [(d.time/1000).toFixed(3), (d.A.A1||0).toFixed(3), (d.A.A2||0).toFixed(3), (d.A.A3||0).toFixed(3), (d.A.A4||0).toFixed(3)];
-            if (HAS_ADJ_RAIL) row.push(d.P.I5||0, d.P.I3||0, d.P.IA||0, (d.P.VA||0).toFixed(3));
-            row.push(d.D.D1||0, d.D.D2||0, d.D.D3||0, d.D.D4||0, d.D.D5||0, d.D.D6||0, d.D.D7||0, d.D.D8||0);
+            const format = (value, precision) => Number.isFinite(value) ? value.toFixed(precision) : '';
+            const row = [(d.time/1000).toFixed(3), ...['A1', 'A2', 'A3', 'A4'].map(pin => format(d.A[pin], 3))];
+            if (HAS_ADJ_RAIL) row.push(format(d.P.I5, 0), format(d.P.I3, 0), format(d.P.IA, 0), format(d.P.VA, 3));
+            row.push(...['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8'].map(pin => d.D[pin] ?? ''), d.connected ? 'ok' : 'disconnected');
             csv += row.join(delimiter) + "\n";
         });
         const blob = new Blob([csv], { type: 'text/csv' });
@@ -1658,67 +2221,29 @@ function initLogger(containerDOM) {
         a.href = URL.createObjectURL(blob); 
         a.download = `datalog_${Date.now()}.csv`;
         a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 0);
     });
-}
 
-// Shared signal measurement formatters (Oscilloscope & Logic Analyzer)
-function formatFrequencyHz(hz) {
-    if (!Number.isFinite(hz) || hz <= 0) return '--';
-    if (hz >= 1e6) return `${(hz / 1e6).toFixed(hz >= 10e6 ? 2 : 3)} MHz`;
-    if (hz >= 1e3) return `${(hz / 1e3).toFixed(hz >= 100e3 ? 1 : (hz >= 10e3 ? 2 : 3))} kHz`;
-    return `${hz.toFixed(hz >= 100 ? 1 : 2)} Hz`;
-}
-
-function formatPeriodSec(sec) {
-    if (!Number.isFinite(sec) || sec <= 0) return '--';
-    if (sec >= 1) return `${sec.toFixed(3)} s`;
-    if (sec >= 1e-3) return `${(sec * 1e3).toFixed(sec >= 0.1 ? 1 : 2)} ms`;
-    if (sec >= 1e-6) return `${(sec * 1e6).toFixed(sec >= 100e-6 ? 1 : 2)} µs`;
-    return `${(sec * 1e9).toFixed(1)} ns`;
-}
-
-// Readout box floating inside a graph. It docks to one side and swaps when the mouse gets close.
-function createMeasureOverlay(wrapper, extraClass) {
-    const box = document.createElement('div');
-    box.className = `measure-overlay hidden ${extraClass || ''}`;
-    wrapper.appendChild(box);
-    let onLeft = false;
-
-    const addText = (parent, className, text) => {
-        const el = document.createElement('span');
-        el.className = className;
-        el.textContent = text;
-        parent.appendChild(el);
+    const onBeforeUnload = (event) => {
+        if (!State.dataStore.length) return;
+        event.preventDefault();
+        event.returnValue = '';
     };
+    window.addEventListener('beforeunload', onBeforeUnload);
 
     return {
-        hide() {
-            box.classList.add('hidden');
-        },
-        show({ title, color, rows, mouseX, centerY, minLeft, maxRight }) {
-            box.textContent = '';
-            addText(box, 'mo-title', title);
-            box.lastChild.style.color = color;
-            rows.forEach(([label, value]) => {
-                addText(box, 'mo-lbl', label);
-                addText(box, 'mo-val', value);
-            });
-            box.classList.remove('hidden');
-
-            const width = box.offsetWidth;
-            const height = box.offsetHeight;
-            if (mouseX !== null) {
-                if (!onLeft && mouseX > maxRight - width - 40) onLeft = true;
-                else if (onLeft && mouseX < minLeft + width + 40) onLeft = false;
-            }
-            box.style.left = `${onLeft ? minLeft + 8 : maxRight - width - 8}px`;
-            box.style.top = `${Math.max(4, Math.min(centerY - height / 2, wrapper.clientHeight - height - 4))}px`;
+        beforeClose: () => !State.dataStore.length || confirm('Close Data Logger and discard recorded data? Export it first if you need to keep it.'),
+        dispose: () => {
+            clearInterval(State.intervalId);
+            resizeObserver.disconnect();
+            window.removeEventListener('mouseup', onMouseUp);
+            window.removeEventListener('beforeunload', onBeforeUnload);
         }
     };
 }
 
 // Oscilloscope app - triggered capture with configurable timebase
-// Real-time waveform display with trigger level, hover measurements, and Shift-drag cursors
+// Real-time waveform display with trigger level and edge selection
 function initScope(containerDOM) {
     // Standard oscilloscope channel color mapping
     const scopeColors = { A1: '#ffcc00', A2: '#34c759', A3: '#007aff', A4: '#ff3b30' };
@@ -1729,8 +2254,6 @@ function initScope(containerDOM) {
     const chToggles = containerDOM.querySelectorAll('.ch-toggle');
     const modeBtns = containerDOM.querySelectorAll('.mode-selector .sub-btn');
     const trigEdgeBtn = containerDOM.querySelector('.trig-edge');
-    const btnExportCsv = containerDOM.querySelector('.scope-export-csv');
-    const overlay = createMeasureOverlay(canvas.parentElement, 'two-col');
 
     let isRunning = false;
     let trigEdgeRising = true;
@@ -1742,285 +2265,12 @@ function initScope(containerDOM) {
     let lastFrameSamples = {};
     let lastFrameActive = [];
 
-    // Start/end times of a Shift-drag measurement; only set while the mouse is held
-    let measure = null;
-
-    // Channel under the mouse; locked while a Shift-drag measurement is active
-    let hoveredChannel = null;
-    let pointerX = null;
-    let statsCache = {};
-
-    function getChannelCard(chIdx) {
-        return containerDOM.querySelector(`.scope-ch-card[data-ch="A${chIdx + 1}"]`);
-    }
-
-    function isChannelVisible(chIdx) {
-        return lastFrameActive.includes(chIdx) && !getChannelCard(chIdx).classList.contains('disabled');
-    }
-
-    function getMeasuredChannelIndex() {
-        if (hoveredChannel !== null && isChannelVisible(hoveredChannel)) return hoveredChannel;
-        const trigCh = parseInt(containerDOM.querySelector('.trig-src').value.replace('A', ''), 10) - 1;
-        if (isChannelVisible(trigCh)) return trigCh;
-        return lastFrameActive.find(isChannelVisible) ?? trigCh;
-    }
-
-    function voltageToY(chIdx, volts, margin, graphH) {
-        const card = getChannelCard(chIdx);
-        const scale = parseFloat(card.querySelector('.ch-scale').value);
-        const offset = parseFloat(card.querySelector('.ch-offset').value);
-        return (margin.top + graphH) - ((volts + offset) / (scale * 8)) * graphH;
-    }
-
-    // Picks the trace closest to the mouse, including the vertical span of steep edges
-    function findChannelNearPointer(pos, margin, graphW, graphH) {
-        const msPerPixel = (visualTimebaseMs * 10) / graphW;
-        const timeMs = xOffsetMs + (pos.x - margin.left) * msPerPixel;
-        let best = null;
-        let bestScore = Infinity;
-
-        lastFrameActive.filter(isChannelVisible).forEach(ch => {
-            const samples = lastFrameSamples[ch];
-            const totalHardwareMs = frameTimebaseMs * 10;
-            const toIndex = ms => Math.round((ms + totalHardwareMs / 2) / (totalHardwareMs / samples.length));
-            const first = Math.max(0, toIndex(timeMs - 3 * msPerPixel));
-            const last = Math.min(samples.length - 1, toIndex(timeMs + 3 * msPerPixel));
-            if (first > last) return;
-
-            let min = Infinity;
-            let max = -Infinity;
-            for (let i = first; i <= last; i++) {
-                if (samples[i] < min) min = samples[i];
-                if (samples[i] > max) max = samples[i];
-            }
-            const toY = raw => voltageToY(ch, (raw / ADC_MAX) * ADC_REF_V, margin, graphH);
-            const center = Math.max(first, Math.min(last, toIndex(timeMs)));
-            const score = Math.max(0, toY(max) - pos.y, pos.y - toY(min))
-                + 0.001 * Math.abs(toY(samples[center]) - pos.y);
-            if (score < bestScore) {
-                bestScore = score;
-                best = ch;
-            }
-        });
-        return best;
-    }
-
-    function computeScopeStats(samples) {
-        const n = samples.length;
-        const scaleV = ADC_REF_V / ADC_MAX;
-        let minRaw = 65535;
-        let maxRaw = 0;
-        let sumV = 0;
-        let sumV2 = 0;
-
-        for (let i = 0; i < n; i++) {
-            const raw = samples[i];
-            if (raw < minRaw) minRaw = raw;
-            if (raw > maxRaw) maxRaw = raw;
-            const v = raw * scaleV;
-            sumV += v;
-            sumV2 += v * v;
-        }
-
-        const vmin = minRaw * scaleV;
-        const vmax = maxRaw * scaleV;
-        const vpp = vmax - vmin;
-        const vavg = sumV / n;
-        const vrms = Math.sqrt(sumV2 / n);
-
-        let freqHz = NaN;
-        let periodSec = NaN;
-        let dutyPct = NaN;
-
-        // Measure frequency & duty only when AC swing is clearly above ADC noise
-        if (vpp >= 0.08) {
-            const mid = (minRaw + maxRaw) * 0.5;
-            const hyst = Math.max(12, (maxRaw - minRaw) * 0.12);
-            const hiThresh = mid + hyst;
-            const loThresh = mid - hyst;
-
-            let state = samples[0] >= mid ? 1 : 0;
-            const rising = [];
-            const falling = [];
-
-            for (let i = 1; i < n; i++) {
-                const curr = samples[i];
-                if (state === 0 && curr >= hiThresh) {
-                    // Walk back locally to find the exact midpoint crossing for sub-sample interpolation
-                    let k = i;
-                    while (k > 1 && samples[k - 1] > mid) k--;
-                    const y0 = samples[k - 1];
-                    const y1 = samples[k];
-                    const frac = (y1 !== y0) ? Math.max(0, Math.min(1, (mid - y0) / (y1 - y0))) : 0;
-                    rising.push((k - 1) + frac);
-                    state = 1;
-                } else if (state === 1 && curr <= loThresh) {
-                    let k = i;
-                    while (k > 1 && samples[k - 1] < mid) k--;
-                    const y0 = samples[k - 1];
-                    const y1 = samples[k];
-                    const frac = (y1 !== y0) ? Math.max(0, Math.min(1, (mid - y0) / (y1 - y0))) : 0;
-                    falling.push((k - 1) + frac);
-                    state = 0;
-                }
-            }
-
-            if (rising.length >= 2) {
-                const totalHardwareSec = (frameTimebaseMs * 10) / 1000;
-                const dtSec = totalHardwareSec / n;
-                const avgCycleSamples = (rising[rising.length - 1] - rising[0]) / (rising.length - 1);
-                if (avgCycleSamples > 0) {
-                    periodSec = avgCycleSamples * dtSec;
-                    freqHz = 1 / periodSec;
-                }
-
-                // Compute average duty cycle across complete cycles
-                let dutySum = 0;
-                let dutyCount = 0;
-                let fIdx = 0;
-                for (let r = 0; r < rising.length - 1; r++) {
-                    const rStart = rising[r];
-                    const rEnd = rising[r + 1];
-                    while (fIdx < falling.length && falling[fIdx] <= rStart) fIdx++;
-                    if (fIdx < falling.length && falling[fIdx] < rEnd) {
-                        dutySum += (falling[fIdx] - rStart) / (rEnd - rStart);
-                        dutyCount++;
-                    }
-                }
-                if (dutyCount > 0) {
-                    dutyPct = (dutySum / dutyCount) * 100;
-                }
-            }
-        }
-
-        return { freqHz, periodSec, dutyPct, vpp, vmin, vmax, vavg, vrms };
-    }
-
-    function sampleVoltageAtTimeMs(chIdx, timeMs) {
-        const samples = lastFrameSamples[chIdx];
-        if (!samples || samples.length === 0) return NaN;
-        const totalHardwareMs = frameTimebaseMs * 10;
-        const captureStartMs = -(totalHardwareMs / 2);
-        const msPerSample = totalHardwareMs / samples.length;
-        const idx = Math.round((timeMs - captureStartMs) / msPerSample);
-        if (idx < 0 || idx >= samples.length) return NaN;
-        return (samples[idx] / ADC_MAX) * ADC_REF_V;
-    }
-
-    // Tracking dot on the hovered trace plus the docked statistics box
-    function drawMeasurements(margin, graphW, graphH, inGraph) {
-        const ch = getMeasuredChannelIndex();
-        if ((!inGraph && !measure) || !isChannelVisible(ch)) {
-            overlay.hide();
-            return;
-        }
-
-        const color = scopeColors[`A${ch + 1}`];
-        const rows = [];
-        const volts = v => Number.isFinite(v) ? `${v.toFixed(2)} V` : '--';
-
-        if (inGraph) {
-            const timeMs = xOffsetMs + ((hoverPos.x - margin.left) / graphW) * visualTimebaseMs * 10;
-            const v = sampleVoltageAtTimeMs(ch, timeMs);
-
-            ctx.save();
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(hoverPos.x, margin.top);
-            ctx.lineTo(hoverPos.x, margin.top + graphH);
-            ctx.stroke();
-
-            const y = voltageToY(ch, v, margin, graphH);
-            if (Number.isFinite(v) && y >= margin.top && y <= margin.top + graphH) {
-                ctx.beginPath();
-                ctx.arc(hoverPos.x, y, 4, 0, Math.PI * 2);
-                ctx.fillStyle = color;
-                ctx.fill();
-                ctx.strokeStyle = '#ffffff';
-                ctx.stroke();
-
-                const label = volts(v);
-                ctx.font = 'bold 11px sans-serif';
-                const labelW = ctx.measureText(label).width + 10;
-                const labelX = hoverPos.x + 10 + labelW > margin.left + graphW ? hoverPos.x - 10 - labelW : hoverPos.x + 10;
-                const labelY = y - 26 < margin.top ? y + 8 : y - 26;
-                ctx.fillStyle = 'rgba(34, 34, 38, 0.92)';
-                ctx.fillRect(labelX, labelY, labelW, 18);
-                ctx.fillStyle = '#ffffff';
-                ctx.textAlign = 'left';
-                ctx.textBaseline = 'middle';
-                ctx.fillText(label, labelX + 5, labelY + 9);
-            }
-            ctx.restore();
-
-            const timeSec = Math.abs(timeMs) / 1000;
-            rows.push(['T', timeSec > 0 ? `${timeMs < 0 ? '-' : '+'}${formatPeriodSec(timeSec)}` : '0'], ['V', volts(v)]);
-        }
-
-        const stats = statsCache[ch] ??= computeScopeStats(lastFrameSamples[ch]);
-        rows.push(
-            ['Freq', formatFrequencyHz(stats.freqHz)], ['Period', formatPeriodSec(stats.periodSec)],
-            ['Duty', Number.isFinite(stats.dutyPct) ? `${stats.dutyPct.toFixed(1)} %` : '--'], ['Vpp', volts(stats.vpp)],
-            ['Min', volts(stats.vmin)], ['Max', volts(stats.vmax)],
-            ['Avg', volts(stats.vavg)], ['RMS', volts(stats.vrms)]
-        );
-
-        if (measure) {
-            const dtSec = Math.abs(measure.endMs - measure.startMs) / 1000;
-            const dv = sampleVoltageAtTimeMs(ch, measure.endMs) - sampleVoltageAtTimeMs(ch, measure.startMs);
-            rows.push(
-                ['Δt', formatPeriodSec(dtSec)], ['1/Δt', dtSec > 0 ? formatFrequencyHz(1 / dtSec) : '--'],
-                ['ΔV', volts(dv)]
-            );
-        }
-
-        overlay.show({
-            title: `A${ch + 1}`,
-            color,
-            rows,
-            mouseX: pointerX,
-            centerY: margin.top,
-            minLeft: margin.left,
-            maxRight: margin.left + graphW
-        });
-    }
-
-    if (btnExportCsv) {
-        btnExportCsv.addEventListener('click', () => {
-            if (lastFrameActive.length === 0) return;
-            const delimiter = getCsvDelimiter();
-            const firstSamples = lastFrameSamples[lastFrameActive[0]];
-            if (!firstSamples || firstSamples.length === 0) return;
-
-            const totalHardwareMs = frameTimebaseMs * 10;
-            const captureStartMs = -(totalHardwareMs / 2);
-            const msPerSample = totalHardwareMs / firstSamples.length;
-            const headers = ['Time(ms)', ...lastFrameActive.map(ch => `A${ch + 1}(V)`)];
-            const lines = [headers.join(delimiter)];
-
-            for (let i = 0; i < firstSamples.length; i++) {
-                const tMs = captureStartMs + i * msPerSample;
-                const row = [tMs.toFixed(6)];
-                for (const ch of lastFrameActive) {
-                    const v = (lastFrameSamples[ch][i] / ADC_MAX) * ADC_REF_V;
-                    row.push(v.toFixed(4));
-                }
-                lines.push(row.join(delimiter));
-            }
-
-            const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `scope_${Date.now()}.csv`;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-        });
-    }
-
     // Debounce config updates to avoid hammering the API
     let configTimeout = null;
+    let configQueue = Promise.resolve();
+    let configRevision = 0;
+    const configStatus = containerDOM.querySelector('.capture-status');
+    const configRetry = containerDOM.querySelector('.capture-retry');
 
     // Sync UI styling with initial active channel states
     chToggles.forEach(btn => {
@@ -2042,6 +2292,9 @@ function initScope(containerDOM) {
     // Packages current UI settings and sends them to the Pico backend
     function sendScopeConfig(runState) {
         if (configTimeout) clearTimeout(configTimeout);
+        const revision = ++configRevision;
+        configStatus.textContent = 'Applying scope settings...';
+        configRetry.hidden = true;
 
         configTimeout = setTimeout(() => {
             const ch = parseInt(containerDOM.querySelector('.trig-src').value.replace('A', '')) - 1;
@@ -2062,12 +2315,20 @@ function initScope(containerDOM) {
             if (!containerDOM.querySelector('.scope-ch-card[data-ch="A4"]').classList.contains('disabled')) mask |= 8;
             if (mask === 0) mask = 1; 
             
-            fetch(`/scope?run=${runState}&trig_ch=${ch}&trig_level=${level}&trig_edge=${edge}&tb=${tb}&mask=${mask}&mode=${modeNum}&x_off=0`)
-                .catch(err => console.error("Scope Config Error:", err));
+            const url = `/scope?run=${runState}&trig_ch=${ch}&trig_level=${level}&trig_edge=${edge}&tb=${tb}&mask=${mask}&mode=${modeNum}&x_off=0`;
+            configQueue = configQueue.then(() => deviceControlRequest(url)).then(() => {
+                if (revision === configRevision) configStatus.textContent = '';
+            }, error => {
+                if (revision === configRevision) {
+                    configStatus.textContent = `Scope state unknown: ${error.message}`;
+                    configRetry.hidden = false;
+                }
+            });
                 
             configTimeout = null;
         }, 100);
     }
+    configRetry.addEventListener('click', () => sendScopeConfig(isRunning ? 1 : 0));
     
     // Toggle acquisition state
     btnRunStop.addEventListener('click', () => {
@@ -2140,7 +2401,6 @@ function initScope(containerDOM) {
 
             lastFrameSamples = chSamples;
             lastFrameActive = activeChannels;
-            statsCache = {};
 
             forceRedraw();
 
@@ -2157,32 +2417,13 @@ function initScope(containerDOM) {
     let lastMouseX = 0;
     let hoverPos = null;
 
-    function timeAtCanvasX(x) {
-        const graphW = canvas.width - 70;
-        const clampedX = Math.max(50, Math.min(50 + graphW, x));
-        return xOffsetMs + ((clampedX - 50) / graphW) * visualTimebaseMs * 10;
-    }
-
     canvas.addEventListener('mousedown', (e) => {
-        if (e.shiftKey && e.button === 0) {
-            e.preventDefault();
-            const rect = canvas.getBoundingClientRect();
-            const startMs = timeAtCanvasX(e.clientX - rect.left);
-            measure = { startMs, endMs: startMs };
-            requestRedraw();
-            return;
-        }
-
         isDragging = true;
         lastMouseX = e.clientX;
         canvas.style.cursor = 'grabbing';
     });
 
     window.addEventListener('mouseup', () => {
-        if (measure) {
-            measure = null;
-            requestRedraw();
-        }
         if (isDragging) {
             isDragging = false;
             canvas.style.cursor = 'crosshair';
@@ -2228,12 +2469,10 @@ function initScope(containerDOM) {
         requestRedraw();
     });
 
-    // Handle drag panning, Shift-drag measurement, and hover tooltips
+    // Handle drag panning and hover tooltips
     canvas.addEventListener('mousemove', (e) => {
         const rect = canvas.getBoundingClientRect();
         const clientX = e.clientX - rect.left;
-
-        if (measure) measure.endMs = timeAtCanvasX(clientX);
 
         if (isDragging) {
             const dx = e.clientX - lastMouseX;
@@ -2256,15 +2495,13 @@ function initScope(containerDOM) {
             requestRedraw();
         } else {
             // Track hover when not dragging
-            hoverPos = { x: clientX, y: e.clientY - rect.top };
-            pointerX = clientX;
+            hoverPos = { x: clientX };
             requestRedraw();
         }
     });
 
     canvas.addEventListener('mouseleave', () => {
         hoverPos = null;
-        pointerX = null;
         requestRedraw();
     });
 
@@ -2294,12 +2531,6 @@ function initScope(containerDOM) {
 
         drawGraticule(margin, graphW, graphH, visualTimebaseMs);
 
-        // Resolve the hovered channel first so measurement dots and readouts agree
-        const inGraph = hoverPos
-            && hoverPos.x >= margin.left && hoverPos.x <= margin.left + graphW
-            && hoverPos.y >= margin.top && hoverPos.y <= margin.top + graphH;
-        if (inGraph && !measure) hoveredChannel = findChannelNearPointer(hoverPos, margin, graphW, graphH) ?? hoveredChannel;
-
         // Render active waveform traces and tooltip
         if (lastFrameActive.length > 0) {
             ctx.save();
@@ -2313,38 +2544,56 @@ function initScope(containerDOM) {
 
             ctx.restore();
 
-            // Start/end lines and trace points of the Shift-drag measurement
-            const ch = getMeasuredChannelIndex();
-            if (measure && isChannelVisible(ch)) {
-                ctx.save();
-                ctx.lineWidth = 1;
-                [measure.startMs, measure.endMs].forEach(tMs => {
-                    const x = margin.left + ((tMs - xOffsetMs) / (visualTimebaseMs * 10)) * graphW;
-                    if (x < margin.left || x > margin.left + graphW) return;
+            // Show tooltip on hover - displays time and voltage at cursor
+            if (hoverPos && hoverPos.x > margin.left && hoverPos.x < canvas.width - margin.right) {
+                const totalVisibleMs = visualTimebaseMs * 10;
+                const msPerSample = totalHardwareMs / (lastFrameSamples[lastFrameActive[0]]?.length || 1);
 
-                    ctx.strokeStyle = '#0d84fa';
-                    ctx.setLineDash([4, 4]);
+                // Map mouse X to time
+                const mouseTimeMs = xOffsetMs + ((hoverPos.x - margin.left) / graphW) * totalVisibleMs;
+                const captureStartMs = -(totalHardwareMs / 2);
+
+                // Find the nearest sample index in the buffer
+                let sampleIdx = Math.round((mouseTimeMs - captureStartMs) / msPerSample);
+
+                if (sampleIdx >= 0 && sampleIdx < lastFrameSamples[lastFrameActive[0]].length) {
+                    // Draw vertical crosshair
+                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
                     ctx.beginPath();
-                    ctx.moveTo(x, margin.top);
-                    ctx.lineTo(x, margin.top + graphH);
+                    ctx.moveTo(hoverPos.x, margin.top);
+                    ctx.lineTo(hoverPos.x, margin.top + graphH);
                     ctx.stroke();
-                    ctx.setLineDash([]);
 
-                    const y = voltageToY(ch, sampleVoltageAtTimeMs(ch, tMs), margin, graphH);
-                    if (y >= margin.top && y <= margin.top + graphH) {
-                        ctx.beginPath();
-                        ctx.arc(x, y, 4, 0, Math.PI * 2);
-                        ctx.fillStyle = '#0d84fa';
-                        ctx.fill();
-                        ctx.strokeStyle = '#ffffff';
-                        ctx.stroke();
-                    }
-                });
-                ctx.restore();
+                    // Setup tooltip box
+                    const boxW = 85;
+                    const boxH = 20 + (lastFrameActive.length * 15);
+                    const boxX = (hoverPos.x + 15 + boxW > canvas.width - margin.right) ? hoverPos.x - boxW - 10 : hoverPos.x + 10;
+
+                    ctx.fillStyle = 'rgba(34, 34, 38, 0.9)';
+                    ctx.strokeStyle = '#555';
+                    ctx.fillRect(boxX, margin.top + 10, boxW, boxH);
+                    ctx.strokeRect(boxX, margin.top + 10, boxW, boxH);
+
+                    ctx.fillStyle = '#fff';
+                    ctx.font = "11px sans-serif";
+                    ctx.textAlign = "left";
+                    ctx.textBaseline = "top";
+
+                    // Format time cleanly
+                    const timeLabel = Math.abs(mouseTimeMs) < 1 ? `${(mouseTimeMs * 1000).toFixed(0)} µs` : `${mouseTimeMs.toFixed(2)} ms`;
+                    ctx.fillText(`T: ${timeLabel}`, boxX + 8, margin.top + 15);
+
+                    let yOffset = margin.top + 31;
+                    lastFrameActive.forEach(ch => {
+                        const raw = lastFrameSamples[ch][sampleIdx];
+                        const voltage = (raw / 4095) * ADC_REF_V;
+                        ctx.fillStyle = scopeColors[`A${ch + 1}`];
+                        ctx.fillText(`A${ch + 1}: ${voltage.toFixed(2)} V`, boxX + 8, yOffset);
+                        yOffset += 15;
+                    });
+                }
             }
         }
-
-        drawMeasurements(margin, graphW, graphH, inGraph);
     }
 
     // Bind real-time config updates to form controls
@@ -2360,9 +2609,7 @@ function initScope(containerDOM) {
             }
             requestRedraw();
         }); 
-        ctrl.addEventListener('change', () => {
-            sendScopeConfig(isRunning ? 1 : 0);
-        });
+        ctrl.addEventListener('change', () => { sendScopeConfig(isRunning ? 1 : 0); });
     });
 
     // Draws a single channel's waveform trace
@@ -2849,206 +3096,36 @@ function initLogicAnalyzer(containerDOM) {
         '#cba6f7', '#5856d6', '#d1f534', '#ff8a65'
     ];
 
-    const btnExportVcd = containerDOM.querySelector('.logic-export-vcd');
-    const overlay = createMeasureOverlay(canvas.parentElement);
-    let hoverPos = null;
-
-    // Pulse under the given sample, plus the neighbouring pulse that completes its period
-    function measurePulse(sampleIdx, mask) {
-        const n = rawLogicData.length;
-        const level = i => (rawLogicData[i] & mask) !== 0;
-        const runStart = i => { while (i > 0 && level(i - 1) === level(i)) i--; return i; };
-        const runEnd = i => { const v = level(i); while (i < n && level(i) === v) i++; return i; };
-
-        const start = runStart(sampleIdx);
-        const end = runEnd(sampleIdx);
-        // A pulse cut off by the buffer boundary has no known width
-        if (start === 0 || end === n) return null;
-
-        const pulse = { start, end, width: end - start, period: null };
-        const next = runEnd(end);
-        if (next < n) {
-            pulse.periodStart = start;
-            pulse.periodEnd = next;
-        } else {
-            const prev = runStart(start - 1);
-            if (prev === 0) return pulse;
-            pulse.periodStart = prev;
-            pulse.periodEnd = end;
-        }
-        pulse.period = pulse.periodEnd - pulse.periodStart;
-        pulse.duty = (level(sampleIdx) ? pulse.width : pulse.period - pulse.width) / pulse.period;
-        return pulse;
-    }
-
-    function formatPulseTime(sec) {
-        const [factor, unit] = sec >= 1 ? [1, 's'] : sec >= 1e-3 ? [1e3, 'ms'] : sec >= 1e-6 ? [1e6, 'µs'] : [1e9, 'ns'];
-        return `${parseFloat((sec * factor).toFixed(3))} ${unit}`;
-    }
-
-    // Dimension arrow between two edges, like Saleae Logic 2
-    function drawMeasureArrow(x0, x1, y, label, left, right) {
-        const from = Math.max(left, x0);
-        const to = Math.min(right, x1);
-        if (to <= from) return;
-
-        ctx.save();
-        ctx.strokeStyle = ctx.fillStyle = '#a0a0ab';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(from, y);
-        ctx.lineTo(to, y);
-        ctx.stroke();
-        [[x0, 1], [x1, -1]].forEach(([x, dir]) => {
-            if (x < left || x > right) return;
-            ctx.beginPath();
-            ctx.moveTo(x, y - 5);
-            ctx.lineTo(x, y + 5);
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.moveTo(x, y);
-            ctx.lineTo(x + dir * 7, y - 3.5);
-            ctx.lineTo(x + dir * 7, y + 3.5);
-            ctx.fill();
-        });
-
-        ctx.font = 'bold 11px sans-serif';
-        const width = ctx.measureText(label).width + 10;
-        const center = Math.max(left + width / 2, Math.min(right - width / 2, (from + to) / 2));
-        ctx.fillStyle = 'rgba(34, 34, 38, 0.92)';
-        ctx.fillRect(center - width / 2, y - 8, width, 16);
-        ctx.fillStyle = '#ffffff';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, center, y);
-        ctx.restore();
-    }
-
-    // Arrows and statistics box for the pulse under the mouse
-    function drawMeasurements(margin, graphW, graphH, visibleSamples) {
-        const right = margin.left + graphW;
-        if (!hoverPos || !rawLogicData
-            || hoverPos.x < margin.left || hoverPos.x > right
-            || hoverPos.y < margin.top || hoverPos.y >= margin.top + graphH) {
-            overlay.hide();
-            return;
-        }
-
-        const laneH = graphH / activeChannels.length;
-        const lane = Math.floor((hoverPos.y - margin.top) / laneH);
-        const ch = activeChannels[lane];
-        const laneTop = margin.top + lane * laneH;
-        const sampleIdx = Math.max(0, Math.min(rawLogicData.length - 1,
-            Math.floor(xOffsetSamples + ((hoverPos.x - margin.left) / graphW) * visibleSamples)));
-        const pulse = measurePulse(sampleIdx, 1 << ch);
-        const rate = displayedSampleRate;
-
-        if (pulse) {
-            const toX = sample => margin.left + ((sample - xOffsetSamples) / visibleSamples) * graphW;
-            drawMeasureArrow(toX(pulse.start), toX(pulse.end), laneTop + laneH * 0.1,
-                formatPulseTime(pulse.width / rate), margin.left, right);
-            if (pulse.period) {
-                drawMeasureArrow(toX(pulse.periodStart), toX(pulse.periodEnd), laneTop + laneH * 0.9,
-                    formatPulseTime(pulse.period / rate), margin.left, right);
-            }
-        }
-
-        overlay.show({
-            title: `D${ch + 1}`,
-            color: colors[ch],
-            rows: [
-                ['Duty', pulse?.period ? `${(pulse.duty * 100).toFixed(2)} %` : '--'],
-                ['Freq', pulse?.period ? formatFrequencyHz(rate / pulse.period) : '--'],
-                ['width⁻¹', pulse ? formatFrequencyHz(rate / pulse.width) : '--']
-            ],
-            mouseX: hoverPos.x,
-            centerY: laneTop + laneH / 2,
-            minLeft: margin.left,
-            maxRight: right
-        });
-    }
-
-    function syncTriggerEdgeControl() {
-        trigEdgeBtn.disabled = trigSrcSelect.value === '-1';
-    }
-    syncTriggerEdgeControl();
-
-    if (btnExportVcd) {
-        btnExportVcd.addEventListener('click', () => {
-            if (!rawLogicData || rawLogicData.length === 0) return;
-            const syms = ['!', '"', '#', '$', '%', '&', "'", '('];
-            const nsPerSample = 1e9 / displayedSampleRate;
-            const lines = [
-                `$date ${new Date().toISOString()} $end`,
-                '$version PicoLab Logic Analyzer $end',
-                '$timescale 1ns $end',
-                '$scope module picolab $end'
-            ];
-            for (let ch = 0; ch < DIGITAL_CHANNEL_COUNT; ch++) {
-                lines.push(`$var wire 1 ${syms[ch]} D${ch + 1} $end`);
-            }
-            lines.push('$upscope $end', '$enddefinitions $end', '#0', '$dumpvars');
-
-            let prevByte = rawLogicData[0];
-            for (let ch = 0; ch < DIGITAL_CHANNEL_COUNT; ch++) {
-                lines.push(`${(prevByte >> ch) & 1}${syms[ch]}`);
-            }
-            lines.push('$end');
-
-            for (let i = 1; i < rawLogicData.length; i++) {
-                const cur = rawLogicData[i];
-                const diff = cur ^ prevByte;
-                if (diff === 0) continue;
-                lines.push(`#${Math.round(i * nsPerSample)}`);
-                for (let ch = 0; ch < DIGITAL_CHANNEL_COUNT; ch++) {
-                    if (diff & (1 << ch)) {
-                        lines.push(`${(cur >> ch) & 1}${syms[ch]}`);
-                    }
-                }
-                prevByte = cur;
-            }
-
-            const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `logic_${Math.round(displayedSampleRate / 1000)}kSps_${Date.now()}.vcd`;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-        });
-    }
-
-    let logicRedrawPending = false;
-    function requestLogicRedraw() {
-        if (!logicRedrawPending) {
-            logicRedrawPending = true;
-            requestAnimationFrame(() => {
-                forceRedraw();
-                logicRedrawPending = false;
-            });
-        }
-    }
-
     let configTimeout = null;
     let configQueue = Promise.resolve();
     let logicGeneration = 0;
+    const configStatus = containerDOM.querySelector('.capture-status');
+    const configRetry = containerDOM.querySelector('.capture-retry');
 
     // Push configuration to the backend before arming
     function sendLogicConfig(runState) {
         if (configTimeout) clearTimeout(configTimeout);
         const generation = ++logicGeneration;
+        configStatus.textContent = 'Applying logic analyzer settings...';
+        configRetry.hidden = true;
         configTimeout = setTimeout(() => {
             const trigPin = trigSrcSelect.value;
             const edge = trigEdgeRising ? 1 : 0;
             const rate = sampleRateSelect.value;
             const url = `/logic?run=${runState}&trig_pin=${trigPin}&trig_edge=${edge}&rate=${rate}&gen=${generation}`;
 
-            configQueue = configQueue
-                .then(() => fetch(url))
-                .catch(err => console.error("Logic Config Error:", err));
+            configQueue = configQueue.then(() => deviceControlRequest(url)).then(() => {
+                if (generation === logicGeneration) configStatus.textContent = '';
+            }, error => {
+                if (generation === logicGeneration) {
+                    configStatus.textContent = `Logic analyzer state unknown: ${error.message}`;
+                    configRetry.hidden = false;
+                }
+            });
             configTimeout = null;
         }, 100);
     }
+    configRetry.addEventListener('click', () => sendLogicConfig(btnRunStop.classList.contains('running') ? 1 : 0));
 
     // Start or cancel a single-shot logic-analyzer capture
     btnRunStop.addEventListener('click', () => {
@@ -3076,7 +3153,6 @@ function initLogicAnalyzer(containerDOM) {
     });
 
     trigSrcSelect.addEventListener('change', () => {
-        syncTriggerEdgeControl();
         sendLogicConfig(btnRunStop.classList.contains('running') ? 1 : 0);
     });
 
@@ -3206,27 +3282,13 @@ function initLogicAnalyzer(containerDOM) {
             xOffsetSamples = NUM_SAMPLES - newVisibleSamples;
         }
 
-        requestLogicRedraw();
-    });
-
-    // Double-click to reset logic analyzer zoom/pan to full capture
-    canvas.addEventListener('dblclick', () => {
-        visualTimebaseUs = getFullScaleTimebaseUs(displayedSampleRate);
-        xOffsetSamples = 0;
-        requestLogicRedraw();
+        forceRedraw();
     });
 
     canvas.addEventListener('mousedown', (e) => {
         isDragging = true;
-        hoverPos = null;
         lastMouseX = e.clientX;
         canvas.style.cursor = 'grabbing';
-        requestLogicRedraw();
-    });
-
-    canvas.addEventListener('mouseleave', () => {
-        hoverPos = null;
-        requestLogicRedraw();
     });
 
     window.addEventListener('mouseup', () => {
@@ -3255,11 +3317,7 @@ function initLogicAnalyzer(containerDOM) {
                 xOffsetSamples = NUM_SAMPLES - visibleSamples;
             }
             
-            requestLogicRedraw();
-        } else {
-            const rect = canvas.getBoundingClientRect();
-            hoverPos = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-            requestLogicRedraw();
+            forceRedraw();
         }
     });
 
@@ -3313,10 +3371,7 @@ function initLogicAnalyzer(containerDOM) {
         const graphW = canvas.width - margin.left - margin.right;
         const graphH = canvas.height - margin.top - margin.bottom;
         
-        if (graphW <= 0 || graphH <= 0 || activeChannels.length === 0) {
-            overlay.hide();
-            return;
-        }
+        if (graphW <= 0 || graphH <= 0 || activeChannels.length === 0) return;
 
         const rate = displayedSampleRate;
         const hwUsPerSample = 1000000 / rate;
@@ -3333,79 +3388,36 @@ function initLogicAnalyzer(containerDOM) {
             ctx.rect(margin.left, margin.top, graphW, graphH);
             ctx.clip();
 
-            // Render each active digital lane (decimated by pixel column when zoomed out for 60 FPS)
-            const samplesPerPixel = visibleSamples / graphW;
+            // Render each active digital lane
             activeChannels.forEach((chIndex, laneIndex) => {
                 const gap = laneH * 0.2; 
                 const baseY = margin.top + (laneIndex + 1) * laneH - gap; 
                 const highY = margin.top + laneIndex * laneH + gap;       
-                const bitMask = 1 << chIndex;
                 
                 ctx.beginPath();
                 ctx.strokeStyle = colors[chIndex];
                 ctx.lineWidth = 1.5;
 
-                if (samplesPerPixel > 2) {
-                    const pixelCols = Math.ceil(graphW);
-                    let prevLastVal = -1;
-                    for (let px = 0; px < pixelCols; px++) {
-                        const s0 = Math.max(0, Math.floor(xOffsetSamples + px * samplesPerPixel));
-                        const s1 = Math.min(rawLogicData.length, Math.ceil(xOffsetSamples + (px + 1) * samplesPerPixel));
-                        if (s0 >= s1) continue;
+                // Calculate which slice of the 80,000 array is currently on screen
+                const startSample = Math.max(0, Math.floor(xOffsetSamples));
+                const endSample = Math.min(rawLogicData.length, Math.ceil(xOffsetSamples + visibleSamples));
 
-                        let hasLow = false;
-                        let hasHigh = false;
-                        for (let s = s0; s < s1; s++) {
-                            if (rawLogicData[s] & bitMask) hasHigh = true;
-                            else hasLow = true;
-                            if (hasLow && hasHigh) break;
+                for (let i = startSample; i < endSample; i++) {
+                    const byteVal = rawLogicData[i];
+                    const val = (byteVal >> chIndex) & 1;
+
+                    const x = margin.left + ((i - xOffsetSamples) / visibleSamples) * graphW;
+                    const y = val === 1 ? highY : baseY;
+
+                    if (i === startSample) {
+                        ctx.moveTo(x, y);
+                    } else {
+                        const prevVal = (rawLogicData[i - 1] >> chIndex) & 1;
+                        if (val !== prevVal) {
+                            // Draw a sharp vertical edge when state changes
+                            ctx.lineTo(x, prevVal === 1 ? highY : baseY);
                         }
-
-                        const x = margin.left + px;
-                        const firstVal = (rawLogicData[s0] & bitMask) ? 1 : 0;
-                        const lastVal = (rawLogicData[s1 - 1] & bitMask) ? 1 : 0;
-
-                        if (hasLow && hasHigh) {
-                            if (prevLastVal !== -1) {
-                                ctx.lineTo(x, prevLastVal === 1 ? highY : baseY);
-                            } else {
-                                ctx.moveTo(x, firstVal === 1 ? highY : baseY);
-                            }
-                            ctx.lineTo(x, baseY);
-                            ctx.lineTo(x, highY);
-                            ctx.moveTo(x, lastVal === 1 ? highY : baseY);
-                        } else {
-                            const y = hasHigh ? highY : baseY;
-                            if (prevLastVal === -1) {
-                                ctx.moveTo(x, y);
-                            } else {
-                                if (prevLastVal !== (hasHigh ? 1 : 0)) {
-                                    ctx.lineTo(x, prevLastVal === 1 ? highY : baseY);
-                                }
-                                ctx.lineTo(x, y);
-                            }
-                        }
-                        prevLastVal = lastVal;
-                    }
-                } else {
-                    // Sample-exact square wave rendering when zoomed in
-                    const startSample = Math.max(0, Math.floor(xOffsetSamples));
-                    const endSample = Math.min(rawLogicData.length, Math.ceil(xOffsetSamples + visibleSamples));
-
-                    for (let i = startSample; i < endSample; i++) {
-                        const val = (rawLogicData[i] & bitMask) ? 1 : 0;
-                        const x = margin.left + ((i - xOffsetSamples) / visibleSamples) * graphW;
-                        const y = val === 1 ? highY : baseY;
-
-                        if (i === startSample) {
-                            ctx.moveTo(x, y);
-                        } else {
-                            const prevVal = (rawLogicData[i - 1] & bitMask) ? 1 : 0;
-                            if (val !== prevVal) {
-                                ctx.lineTo(x, prevVal === 1 ? highY : baseY);
-                            }
-                            ctx.lineTo(x, y);
-                        }
+                        ctx.lineTo(x, y);
                     }
                 }
                 ctx.stroke();
@@ -3426,11 +3438,9 @@ function initLogicAnalyzer(containerDOM) {
 
             drawDecodedFrames(margin, graphW, graphH, visibleSamples);
         }
-
-        drawMeasurements(margin, graphW, graphH, visibleSamples);
     }
 
-    // Draws the timing grid and labels with adaptive precision so zoomed ticks never duplicate
+    // Draws the timing grid and labels
     function drawGraticule(margin, graphW, graphH, visualTbUs, hwTbUs, hwUsPerSample, visibleSamples) {
         const hDivs = 10;
         const dx = graphW / hDivs;
@@ -3451,10 +3461,6 @@ function initLogicAnalyzer(containerDOM) {
         ctx.textAlign = "center"; 
         ctx.textBaseline = "top";
         
-        // Choose decimal precision based on the grid division step size
-        const msDecimals = visualTbUs < 1 ? 4 : (visualTbUs < 10 ? 3 : 2);
-        const usDecimals = visualTbUs < 1 ? 2 : (visualTbUs < 10 ? 1 : 0);
-
         // X-axis labels (time relative to trigger)
         for (let i = 0; i <= hDivs; i++) {
             let x = margin.left + Math.round(i * dx);
@@ -3462,9 +3468,9 @@ function initLogicAnalyzer(containerDOM) {
             // Calculate absolute time based on hardware sample offset + visual zoom
             let timeValUs = (xOffsetSamples * hwUsPerSample) + (i * visualTbUs); 
             
-            let label = Math.abs(timeValUs) < 1e-6 ? '0' : 
-                        timeValUs >= 1000 ? `+${(timeValUs / 1000).toFixed(msDecimals)} ms` : 
-                        `+${timeValUs.toFixed(usDecimals)} µs`;
+            let label = timeValUs === 0 ? '0' :
+                        timeValUs >= 1000 ? `+${(timeValUs / 1000).toFixed(2)} ms` :
+                        `+${Math.round(timeValUs)} µs`;
                         
             ctx.fillText(label, x, margin.top + graphH + 6);
         }
@@ -3474,16 +3480,67 @@ function initLogicAnalyzer(containerDOM) {
 // Bus utilities - shared code for I2C and SPI master interfaces
 // Handles request/response logging, payload formatting, and event synchronization
 
-// Remove all non-hex characters and convert to uppercase
-function cleanHexInput(str) {
-    return (str || '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
-}
+function createBusValidator(containerDOM, bus) {
+    const message = containerDOM.querySelector('.bus-validation');
+    const inputs = containerDOM.querySelectorAll('.bus-controls input');
+    function clearError() {
+        message.textContent = '';
+        inputs.forEach(input => input.removeAttribute('aria-invalid'));
+    }
+    inputs.forEach(input => input.addEventListener('input', clearError));
 
-// Ensure non-negative integer for input parameters
-function parseNonNegativeInt(value, fallback = 1) {
-    const parsed = parseInt(value, 10);
-    if (!Number.isFinite(parsed)) return fallback;
-    return Math.max(0, parsed);
+    return function validate(operation) {
+        clearError();
+        const result = {};
+        function invalid(input, text) {
+            input.setAttribute('aria-invalid', 'true');
+            message.textContent = text;
+            input.focus();
+            return null;
+        }
+
+        if (bus === 'i2c') {
+            const input = containerDOM.querySelector('#i2c-addr');
+            const value = input.value.trim().replace(/^0x/i, '');
+            const address = /^[0-9a-f]{1,2}$/i.test(value) ? parseInt(value, 16) : NaN;
+            if (address < 0x08 || address > 0x77 || !Number.isFinite(address)) {
+                return invalid(input, 'Address must be a 7-bit hex value from 08 to 77.');
+            }
+            result.addr = address;
+        }
+
+        if (operation !== 'read') {
+            const input = containerDOM.querySelector(`#${bus}-tx`);
+            const value = input.value.trim();
+            if (value && !/^(?:[0-9a-f]{2})+(?:\s+(?:[0-9a-f]{2})+)*$/i.test(value)) {
+                return invalid(input, 'TX must contain complete hex byte pairs, e.g. 00 FF.');
+            }
+            result.tx = value.replace(/\s+/g, '').toUpperCase();
+            if (result.tx.length > 256) return invalid(input, 'TX is limited to 128 bytes.');
+            if (bus === 'i2c' && operation === 'writeread' && !result.tx) {
+                return invalid(input, 'Write then Read requires at least one TX byte.');
+            }
+        }
+
+        if (operation !== 'write') {
+            const input = containerDOM.querySelector(`#${bus}-rx-len`);
+            const min = bus === 'i2c' ? 1 : 0;
+            const value = input.value.trim();
+            const length = /^\d+$/.test(value) ? Number(value) : NaN;
+            if (!Number.isInteger(length) || length < min || length > 128) {
+                return invalid(input, `RX length must be a whole number from ${min} to 128.`);
+            }
+            result.rlen = length;
+
+            if (bus === 'spi') {
+                const padInput = containerDOM.querySelector('#spi-pad');
+                const pad = padInput.value.trim();
+                if (!/^[0-9a-f]{2}$/i.test(pad)) return invalid(padInput, 'Pad must be one hex byte, e.g. 00 or FF.');
+                result.pad = parseInt(pad, 16);
+            }
+        }
+        return result;
+    };
 }
 
 // Format timestamp string for bus transaction logging
@@ -3532,54 +3589,74 @@ function formatBusPayload(payload) {
     return JSON.stringify(payload);
 }
 
-// Wait for asynchronous SSE bus response event with a timeout
-function waitForBusEvent(busType, containerDOM, timeoutMs = 1500) {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            window.removeEventListener('pico-bus-rx', onBusEvent);
-            reject(new Error('Bus response timeout'));
-        }, timeoutMs);
+// The firmware has one shared pending event for both buses.
+let busRequestQueue = Promise.resolve();
+let nextBusRequestId = Math.floor(Math.random() * 1000000000) + 1;
+const busConfiguredBaud = { i2c: null, spi: null };
 
-        function onBusEvent(e) {
-            if (!document.body.contains(containerDOM)) return;
-            if (!e.detail || e.detail.bus !== busType) return;
-            clearTimeout(timer);
-            window.removeEventListener('pico-bus-rx', onBusEvent);
-            resolve(e.detail);
-        }
-
-        window.addEventListener('pico-bus-rx', onBusEvent);
-    });
+function requestBusWithEvent(options) {
+    const request = busRequestQueue.then(() => performBusRequest(options));
+    busRequestQueue = request.catch(() => {});
+    return request;
 }
 
-// Perform GET request to the Pico bus API and log the outcome
-async function requestBusWithEvent({ busType, url, operation, requestText, logger, containerDOM }) {
+async function performBusRequest({ busType, url, operation, requestText, logger, signal, baud, defaultBaud }) {
+    if (signal && signal.aborted) throw new Error('Stopped');
+    if (!baud && defaultBaud && !busConfiguredBaud[busType]) baud = defaultBaud;
+    if (baud && busConfiguredBaud[busType] !== baud) {
+        await performBusRequest({
+            busType, url: `/${busType}?action=setup&baud=${baud}`, operation: 'setup',
+            requestText: `baud=${baud}`, logger, signal
+        });
+    }
+    const id = nextBusRequestId;
+    nextBusRequestId = nextBusRequestId >= 2000000000 ? 1 : nextBusRequestId + 1;
+    const controller = new AbortController();
     try {
-        const waitPromise = waitForBusEvent(busType, containerDOM);
-        const response = await fetch(url);
-        const bodyText = await response.text();
-        if (!response.ok) {
-            const errText = bodyText ? bodyText : `HTTP ${response.status}`;
-            logger.addRow({
-                direction: 'TX',
-                operation,
-                request: requestText,
-                response: errText,
-                status: 'error'
-            });
-            throw new Error(errText);
-        }
-
-        const payload = await waitPromise;
+        const payload = await new Promise((resolve, reject) => {
+            let settled = false;
+            let received = null;
+            let responseOk = false;
+            const finish = (error, data) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                window.removeEventListener('pico-bus-rx', onBusEvent);
+                if (error) {
+                    controller.abort();
+                    reject(error);
+                } else resolve(data);
+            };
+            const onBusEvent = (event) => {
+                if (event.detail && event.detail.bus === busType && event.detail.id === id) {
+                    received = event.detail;
+                    if (responseOk) finish(null, received);
+                }
+            };
+            const timer = setTimeout(() => finish(new Error('Bus response timeout')), 3000);
+            window.addEventListener('pico-bus-rx', onBusEvent);
+            fetch(`${url}&id=${id}`, { headers: DEVICE_HEADERS, signal: controller.signal }).then(async response => {
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const result = await response.json();
+                if (result.error) throw new Error(result.error);
+                if (result.status !== 'ok') throw new Error('Invalid device response');
+                responseOk = true;
+                if (received) finish(null, received);
+            }).catch(error => finish(error));
+        });
+        if (payload.err !== undefined) throw new Error(payload.msg || `Bus error ${payload.err}`);
+        if (operation === 'setup') busConfiguredBaud[busType] = new URLSearchParams(url.split('?')[1]).get('baud');
+        if (signal && signal.aborted) throw new Error('Stopped');
         logger.addRow({
             direction: 'TX/RX',
             operation,
             request: requestText,
             response: formatBusPayload(payload),
-            status: payload.err === undefined ? 'ok' : `err ${payload.err}`
+            status: 'ok'
         });
         return payload;
     } catch (err) {
+        if (operation === 'setup') busConfiguredBaud[busType] = null;
         logger.addRow({
             direction: 'TX/RX',
             operation,
@@ -3591,225 +3668,119 @@ async function requestBusWithEvent({ busType, url, operation, requestText, logge
     }
 }
 
-// I2C Master app - configure baud rate, scan addresses, write/read device registers
-function initI2CMaster(containerDOM) {
-    const logger = createBusTableLogger(containerDOM, '#i2c-log-body');
-    const baudSelect = containerDOM.querySelector('#i2c-baud');
-    const rxLenInput = containerDOM.querySelector('#i2c-rx-len');
-    let configuredBaud = null;
-    let setupPromise = null;
+function initBusMaster(containerDOM, bus) {
+    const logger = createBusTableLogger(containerDOM, `#${bus}-log-body`);
+    const baudSelect = containerDOM.querySelector(`#${bus}-baud`);
+    const portStatus = containerDOM.querySelector('.port-status');
+    const validate = createBusValidator(containerDOM, bus);
+    const baudValues = Array.from(baudSelect.options, option => option.value);
+    const label = `${bus.toUpperCase()} manual control`;
 
-    if (rxLenInput) {
-        rxLenInput.addEventListener('input', () => {
-            if (rxLenInput.value === '') return;
-            rxLenInput.value = String(parseNonNegativeInt(rxLenInput.value, 0));
-        });
+    function currentCommand(operation) {
+        const params = validate(operation);
+        return params ? { operation, baud: baudSelect.value, ...params } : null;
+    }
 
-        rxLenInput.addEventListener('change', () => {
-            rxLenInput.value = String(parseNonNegativeInt(rxLenInput.value, 1));
+    function validCommand(command) {
+        if (!command || typeof command !== 'object' ||
+            !['write', 'read', 'writeread'].includes(command.operation) || !baudValues.includes(command.baud)) return false;
+        if (bus === 'i2c' && (!Number.isInteger(command.addr) || command.addr < 8 || command.addr > 119)) return false;
+        if (command.operation !== 'read' &&
+            (typeof command.tx !== 'string' || !/^(?:[0-9A-F]{2}){0,128}$/.test(command.tx) ||
+             (bus === 'i2c' && command.operation === 'writeread' && !command.tx))) return false;
+        if (command.operation !== 'write' &&
+            (!Number.isInteger(command.rlen) || command.rlen < (bus === 'i2c' ? 1 : 0) || command.rlen > 128 ||
+             (bus === 'spi' && (!Number.isInteger(command.pad) || command.pad < 0 || command.pad > 255)))) return false;
+        return true;
+    }
+
+    function describe(command) {
+        const parts = [command.operation];
+        if (bus === 'i2c') parts.push(`addr=0x${command.addr.toString(16).toUpperCase()}`);
+        if (command.operation !== 'read') parts.push(`tx=${command.tx || '(empty)'}`);
+        if (command.operation !== 'write') parts.push(`rx=${command.rlen}`);
+        if (bus === 'spi' && command.operation !== 'write') parts.push(`pad=0x${command.pad.toString(16).toUpperCase()}`);
+        parts.push(`${command.baud} Hz`);
+        return parts.join(' ');
+    }
+
+    function sendCommand(command) {
+        if (!validCommand(command)) throw new Error('Invalid saved command');
+        const query = new URLSearchParams({ action: command.operation });
+        if (bus === 'i2c') query.set('addr', String(command.addr));
+        if (command.operation !== 'read') query.set('data', command.tx);
+        if (command.operation !== 'write') {
+            query.set('rlen', String(command.rlen));
+            if (bus === 'spi') query.set('send', String(command.pad));
+        }
+        return requestBusWithEvent({
+            busType: bus, baud: command.baud, url: `/${bus}?${query}`,
+            operation: command.operation, requestText: describe(command), logger
         });
     }
 
-    // Apply baud rate settings before transaction if needed
-    async function ensureSetup(force = false) {
+    async function manual(action) {
+        try {
+            await withPortLock(bus, label, action);
+            portStatus.textContent = '';
+        } catch (error) {
+            portStatus.textContent = error.message;
+        }
+    }
+
+    const slotControls = initCommandSlots(containerDOM, bus, {
+        getCurrent: currentCommand,
+        getParentWindow: () => openWindows[bus],
+        loadCommand(command) {
+            baudSelect.value = command.baud;
+            function setInput(selector, value) {
+                const input = containerDOM.querySelector(selector);
+                input.value = value;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            if (bus === 'i2c') setInput('#i2c-addr', command.addr.toString(16).toUpperCase().padStart(2, '0'));
+            if (command.operation !== 'read') setInput(`#${bus}-tx`, command.tx);
+            if (command.operation !== 'write') {
+                setInput(`#${bus}-rx-len`, String(command.rlen));
+                if (bus === 'spi') setInput('#spi-pad', command.pad.toString(16).toUpperCase().padStart(2, '0'));
+            }
+        },
+        isValid: validCommand, send: sendCommand, summarize: describe,
+        preview(command) {
+            const action = { write: 'Write', read: 'Read', writeread: 'Write/Read' }[command.operation];
+            const address = bus === 'i2c' ? ` 0x${command.addr.toString(16).toUpperCase()}` : '';
+            const payload = command.operation === 'read' ? ` ${command.rlen}B`
+                : command.tx ? ` ${command.tx}` : '';
+            return `${action}${address}${payload}`;
+        }
+    });
+
+    function setup() {
         const baud = baudSelect.value;
-        if (!force && configuredBaud === baud) return;
-        if (setupPromise) return setupPromise;
-
-        setupPromise = requestBusWithEvent({
-            busType: 'i2c',
-            url: `/i2c?action=setup&baud=${baud}`,
-            operation: 'setup',
-            requestText: `baud=${baud}`,
-            logger,
-            containerDOM
-        }).then(() => {
-            configuredBaud = baud;
-        }).finally(() => {
-            setupPromise = null;
+        return requestBusWithEvent({
+            busType: bus, url: `/${bus}?action=setup&baud=${baud}`,
+            operation: 'setup', requestText: `baud=${baud}`, logger
         });
-
-        return setupPromise;
     }
-
-    // Helper to gather configuration from the UI inputs
-    function getParams() {
-        return {
-            addr: parseInt(cleanHexInput(containerDOM.querySelector('#i2c-addr').value), 16),
-            tx: cleanHexInput(containerDOM.querySelector('#i2c-tx').value),
-            rlen: parseNonNegativeInt(containerDOM.querySelector('#i2c-rx-len').value, 1)
-        };
+    baudSelect.addEventListener('change', () => { manual(setup); });
+    containerDOM.querySelector(`#btn-${bus}-clear-log`).addEventListener('click', () => logger.clear());
+    for (const [suffix, operation] of [['write', 'write'], ['read', 'read'], ['wr', 'writeread']]) {
+        containerDOM.querySelector(`#btn-${bus}-${suffix}`).addEventListener('click', () => {
+            const command = currentCommand(operation);
+            if (command) manual(() => sendCommand(command));
+        });
     }
-
-    baudSelect.addEventListener('change', async () => {
-        configuredBaud = null;
-        await ensureSetup(true);
-    });
-
-    containerDOM.querySelector('#btn-i2c-clear-log').addEventListener('click', () => logger.clear());
-
-    // Probe bus for active I2C addresses
-    containerDOM.querySelector('#btn-i2c-scan').addEventListener('click', async () => {
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'i2c',
-            url: '/i2c?action=scan',
-            operation: 'scan',
-            requestText: 'addr=0x08..0x77',
-            logger,
-            containerDOM
+    if (bus === 'i2c') {
+        containerDOM.querySelector('#btn-i2c-scan').addEventListener('click', () => {
+            manual(() => requestBusWithEvent({
+                busType: bus, baud: baudSelect.value, url: '/i2c?action=scan',
+                operation: 'scan', requestText: 'addr=0x08..0x77', logger
+            }));
         });
-    });
-
-    // Execute standard I2C Write operation
-    containerDOM.querySelector('#btn-i2c-write').addEventListener('click', async () => {
-        const p = getParams();
-        if (!Number.isInteger(p.addr)) {
-            logger.addRow({ direction: 'TX', operation: 'write', request: '-', response: 'Invalid address', status: 'error' });
-            return;
-        }
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'i2c',
-            url: `/i2c?action=write&addr=${p.addr}&data=${p.tx}`,
-            operation: 'write',
-            requestText: `addr=0x${p.addr.toString(16).toUpperCase()}, data=${p.tx || '(empty)'}`,
-            logger,
-            containerDOM
-        });
-    });
-
-    // Execute standard I2C Read operation
-    containerDOM.querySelector('#btn-i2c-read').addEventListener('click', async () => {
-        const p = getParams();
-        if (!Number.isInteger(p.addr)) {
-            logger.addRow({ direction: 'TX', operation: 'read', request: '-', response: 'Invalid address', status: 'error' });
-            return;
-        }
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'i2c',
-            url: `/i2c?action=read&addr=${p.addr}&rlen=${p.rlen}`,
-            operation: 'read',
-            requestText: `addr=0x${p.addr.toString(16).toUpperCase()}, rlen=${p.rlen}`,
-            logger,
-            containerDOM
-        });
-    });
-
-    // Execute combined I2C Write-Read operation (common for reading specific registers)
-    containerDOM.querySelector('#btn-i2c-wr').addEventListener('click', async () => {
-        const p = getParams();
-        if (!Number.isInteger(p.addr)) {
-            logger.addRow({ direction: 'TX', operation: 'writeread', request: '-', response: 'Invalid address', status: 'error' });
-            return;
-        }
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'i2c',
-            url: `/i2c?action=writeread&addr=${p.addr}&data=${p.tx}&rlen=${p.rlen}`,
-            operation: 'writeread',
-            requestText: `addr=0x${p.addr.toString(16).toUpperCase()}, tx=${p.tx || '(empty)'}, rlen=${p.rlen}`,
-            logger,
-            containerDOM
-        });
-    });
-
-    ensureSetup(true).catch(() => {});
+    }
+    if (!portLocks.owner(bus)) manual(setup);
+    return slotControls;
 }
 
-// SPI Master app - configure SPI bus speed and perform full-duplex transfers
-function initSPIMaster(containerDOM) {
-    const logger = createBusTableLogger(containerDOM, '#spi-log-body');
-    const baudSelect = containerDOM.querySelector('#spi-baud');
-    const rxLenInput = containerDOM.querySelector('#spi-rx-len');
-    let configuredBaud = null;
-    let setupPromise = null;
-
-    if (rxLenInput) {
-        rxLenInput.addEventListener('input', () => {
-            if (rxLenInput.value === '') return;
-            rxLenInput.value = String(parseNonNegativeInt(rxLenInput.value, 0));
-        });
-
-        rxLenInput.addEventListener('change', () => {
-            rxLenInput.value = String(parseNonNegativeInt(rxLenInput.value, 1));
-        });
-    }
-
-    // Apply baud rate settings before transaction if needed
-    async function ensureSetup(force = false) {
-        const baud = baudSelect.value;
-        if (!force && configuredBaud === baud) return;
-        if (setupPromise) return setupPromise;
-
-        setupPromise = requestBusWithEvent({
-            busType: 'spi',
-            url: `/spi?action=setup&baud=${baud}`,
-            operation: 'setup',
-            requestText: `baud=${baud}`,
-            logger,
-            containerDOM
-        }).then(() => {
-            configuredBaud = baud;
-        }).finally(() => {
-            setupPromise = null;
-        });
-
-        return setupPromise;
-    }
-
-    baudSelect.addEventListener('change', async () => {
-        configuredBaud = null;
-        await ensureSetup(true);
-    });
-
-    containerDOM.querySelector('#btn-spi-clear-log').addEventListener('click', () => logger.clear());
-
-    // Execute a standard SPI Write operation
-    containerDOM.querySelector('#btn-spi-write').addEventListener('click', async () => {
-        const tx = cleanHexInput(containerDOM.querySelector('#spi-tx').value);
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'spi',
-            url: `/spi?action=write&data=${tx}`,
-            operation: 'write',
-            requestText: `tx=${tx || '(empty)'}`,
-            logger,
-            containerDOM
-        });
-    });
-
-    // Execute a standard SPI Read operation
-    containerDOM.querySelector('#btn-spi-read').addEventListener('click', async () => {
-        const rlen = parseNonNegativeInt(containerDOM.querySelector('#spi-rx-len').value, 1);
-        const pad = parseInt(cleanHexInput(containerDOM.querySelector('#spi-pad').value) || '0', 16);
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'spi',
-            url: `/spi?action=read&rlen=${rlen}&send=${pad}`,
-            operation: 'read',
-            requestText: `rlen=${rlen}, pad=0x${pad.toString(16).toUpperCase()}`,
-            logger,
-            containerDOM
-        });
-    });
-
-    // Execute a combined SPI Write-Read operation
-    containerDOM.querySelector('#btn-spi-wr').addEventListener('click', async () => {
-        const tx = cleanHexInput(containerDOM.querySelector('#spi-tx').value);
-        const rlen = parseNonNegativeInt(containerDOM.querySelector('#spi-rx-len').value, 1);
-        const pad = parseInt(cleanHexInput(containerDOM.querySelector('#spi-pad').value) || '0', 16);
-        await ensureSetup();
-        await requestBusWithEvent({
-            busType: 'spi',
-            url: `/spi?action=writeread&data=${tx}&rlen=${rlen}&send=${pad}`,
-            operation: 'writeread',
-            requestText: `tx=${tx || '(empty)'}, rlen=${rlen}, pad=0x${pad.toString(16).toUpperCase()}`,
-            logger,
-            containerDOM
-        });
-    });
-
-    ensureSetup(true).catch(() => {});
-}
+function initI2CMaster(containerDOM) { return initBusMaster(containerDOM, 'i2c'); }
+function initSPIMaster(containerDOM) { return initBusMaster(containerDOM, 'spi'); }

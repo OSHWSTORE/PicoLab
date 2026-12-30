@@ -1,0 +1,1 @@
+{"error":"Request refused: commands are only accepted from the Pico.Lab page. Requests made by a browser need the X-PicoLab header."}

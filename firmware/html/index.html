@@ -42,6 +42,7 @@
     </style>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="winbox.min.css">
+    <link rel="stylesheet" href="codemirror.min.css">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -60,6 +61,11 @@
             <div id="taskbar-apps" class="taskbar-apps"></div>
         </div>
         <div class="bar-right">
+            <div id="agent-chip" class="agent-chip" hidden>
+                <button type="button" class="agent-chip-open" title="Show what AI agents did"><span class="agent-dot"></span><span class="agent-chip-text" role="status"></span></button>
+                <button type="button" class="agent-chip-stop" title="Switch off the outputs that agents switched on, and let agents only read until you allow them again">Stop</button>
+            </div>
+            <div id="resource-status" class="resource-status" title="Free heap is an estimate, excluding reserved stacks. CPU0 loop is the share of core 0 loop time spent in task handlers, including polling and waits; it is not overall CPU utilization.">Heap -- · CPU0 loop --</div>
             <div id="connection-status" class="status-indicator">
                 <div class="status-dot"></div>
                 <span class="status-text">Disconnected</span>
@@ -101,12 +107,20 @@
                 <div class="icon-box"><svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="17" rx="3"></rect><path d="M6 2V3"></path><path d="M12 2V3"></path><path d="M18 2V3"></path><path d="M6 21v1"></path><path d="M12 21v1"></path><path d="M18 21v1"></path><text x="12" y="15.3" text-anchor="middle" fill="currentColor" stroke="none" font-weight="bold" font-size="9" font-family="Segoe UI, Arial, sans-serif">SPI</text></svg></div>
                 <span>SPI Master</span>
             </div>
+            <div class="app-icon launcher" data-app="automation">
+                <div class="icon-box"><svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5 3 12l5 7M16 5l5 7-5 7M14 3l-4 18"/></svg></div>
+                <span>Automation</span>
+            </div>
         </div>
         
         <div class="start-system-options">
             <div class="sys-item launcher" data-app="settings">
                 <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
                 System Settings
+            </div>
+            <div class="sys-item launcher" data-app="agents">
+                <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13v2M15 13v2M1.5 13v3M22.5 13v3"/><circle cx="12" cy="3" r="1"/></svg>
+                AI Agents
             </div>
             <div class="sys-item launcher" data-app="about">
                 <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="18" x2="12" y2="11.3"></line><line x1="13.29" y1="7.9" x2="10.71" y2="7.9"></line></svg>
@@ -127,7 +141,7 @@
         
         <div id="template-power" class="app-content">
             <div class="scope-layout power-app">
-                
+                <div class="power-status port-status" role="status" aria-live="polite"></div>
                 <div class="power-controls">
                     
                     <div class="power-control-card" data-output="5v">
@@ -159,14 +173,18 @@
                         </div>
                         <div class="ch-row">
                             <span class="ch-label normal-case">VOLTAGE (V)</span>
-                            <div class="offset-control" style="width: 65px;">
-                                <input type="number" class="power-voltage-input" step="0.1" min="0.5" max="5.0" value="1.10">
+                            <div class="offset-control power-adjust-control">
+                                <button type="button" class="power-adjust-step" data-target="voltage" data-direction="-1" aria-label="Decrease output voltage">−</button>
+                                <input type="number" class="power-voltage-input" step="0.1" min="0.8" max="5.0" value="1.10" aria-label="Output voltage in volts">
+                                <button type="button" class="power-adjust-step" data-target="voltage" data-direction="1" aria-label="Increase output voltage">+</button>
                             </div>
                         </div>
                         <div class="ch-row">
                             <span class="ch-label normal-case">LIMIT (mA)</span>
-                            <div class="offset-control" style="width: 65px;">
-                                <input type="number" class="power-current-limit-input" step="50" min="50" max="500" value="500">
+                            <div class="offset-control power-adjust-control">
+                                <button type="button" class="power-adjust-step" data-target="limit" data-direction="-1" aria-label="Decrease current limit">−</button>
+                                <input type="number" class="power-current-limit-input" step="50" min="50" max="500" value="500" aria-label="Current limit in milliamps">
+                                <button type="button" class="power-adjust-step" data-target="limit" data-direction="1" aria-label="Increase current limit">+</button>
                             </div>
                         </div>
                     </div>
@@ -222,6 +240,7 @@
                     <canvas id="logic-canvas"></canvas>
                 </div>
 
+                <div class="capture-feedback"><span class="capture-status" role="status" aria-live="polite"></span><button type="button" class="action-btn outline capture-retry" hidden>Retry</button></div>
                 <div class="logic-controls control-bar">
                     <button class="action-btn outline run-control-btn btn-run-stop stopped">
                         <svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> Run
@@ -269,13 +288,13 @@
                             <button class="action-btn outline decoder-apply">Apply</button>
                         </div>
                     </div>
+
                     <div style="flex-grow: 1;"></div>
                     <div class="divider"></div>
 
                     <span class="ctrl-label">Trigger</span>
-                    <select class="compact-select trig-src" style="width: 68px;">
-                        <option value="-1">Now</option>
-                        <option value="0" selected>D1</option>
+                    <select class="compact-select trig-src" style="width: 60px;">
+                        <option value="0">D1</option>
                         <option value="1">D2</option>
                         <option value="2">D3</option>
                         <option value="3">D4</option>
@@ -304,10 +323,6 @@
                         <option value="200000">200 kS/s</option>
                         <option value="100000">100 kS/s</option>
                     </select>
-
-                    <button class="action-btn outline icon-btn export-icon-btn logic-export-vcd" title="Export VCD (PulseView / GTKWave)">
-                        <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg>
-                    </button>
                 </div>
             </div>
         </div>
@@ -368,8 +383,8 @@
                         </select>
                     </div>
 
-                    <button class="action-btn outline icon-btn export-icon-btn export-btn" title="Export CSV" style="margin-left: auto;">
-                        <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg>
+                    <button class="action-btn outline export-btn" title="Export CSV" style="margin-left: auto; display: flex; align-items: center; gap: 6px;">
+                        <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M5 20h14v-2H5m14-9h-4V3H9v6H5l7 7z"/></svg> Export .CSV
                     </button>
                 </div>
             </div>
@@ -455,10 +470,12 @@
                     <canvas class="scope-canvas"></canvas>
                 </div>
 
+                <div class="capture-feedback"><span class="capture-status" role="status" aria-live="polite"></span><button type="button" class="action-btn outline capture-retry" hidden>Retry</button></div>
                 <div class="scope-controls control-bar">
                     <button class="action-btn outline run-control-btn btn-run-stop stopped">
                         <svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> Run
                     </button>
+
                     <div class="divider"></div>
 
                     <span class="ctrl-label">Mode</span>
@@ -499,16 +516,13 @@
                         <option value="50">50 ms/div</option>
                         <option value="100">100 ms/div</option>
                     </select>
-
-                    <button class="action-btn outline icon-btn export-icon-btn scope-export-csv" title="Export current frame as CSV">
-                        <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg>
-                    </button>
                 </div>
             </div>
         </div>
 
         <div id="template-gpio" class="app-content">
             <div class="configurator-container">
+                <div class="gpio-status port-status" role="status" aria-live="polite"></div>
                 <div class="logic-channels" style="margin: 0 auto; padding-top: 10px;">
                     <button class="pin-select-btn" data-pin="D1">D1</button>
                     <button class="pin-select-btn" data-pin="D2">D2</button>
@@ -557,6 +571,8 @@
                         <svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" fill="none" stroke-width="1.5"><path d="M4 6h16 M4 10h16 M4 14h8 M4 18h8 M15 14l4 4 M19 14l-4 4" /></svg>
                     </button>
                 </div>
+                <div class="port-status" role="status" aria-live="polite"></div>
+                <div class="command-slots"></div>
             </div>
         </div>
 
@@ -641,7 +657,177 @@
                     </div>
                 </div>
 
+                <form class="settings-section agent-settings">
+                    <div class="settings-section-title">AI agents</div>
+                    <p class="settings-note">AI agents and scripts on this computer can use Pico.Lab as an MCP server at <code class="agent-address"></code>. To connect Claude Code, run:</p>
+                    <code class="agent-command"></code>
+                    <div class="settings-row agent-power-row">
+                        <label class="settings-label" for="agent-max-voltage">Highest ADJ voltage</label>
+                        <span><input type="number" id="agent-max-voltage" class="agent-max-voltage" min="0.8" max="5" step="0.01" required> V</span>
+                    </div>
+                    <div class="settings-row agent-power-row">
+                        <label class="settings-label" for="agent-max-current">Highest ADJ current limit</label>
+                        <span><input type="number" id="agent-max-current" class="agent-max-current" min="50" max="500" step="50" required> mA</span>
+                    </div>
+                    <div class="settings-row settings-row-stack">
+                        <div class="settings-label">Pins agents may use</div>
+                        <div class="agent-pins"></div>
+                    </div>
+                    <div class="settings-row agent-time-row">
+                        <label class="settings-label" for="agent-auto-off">Switch outputs off after</label>
+                        <span><input type="number" id="agent-auto-off" class="agent-auto-off" min="0" max="1440" step="1" required> minutes</span>
+                    </div>
+                    <p class="settings-note">Counted from the last call of an agent. Only outputs that agents switched on go off. 0 keeps them on.</p>
+                    <p class="settings-note">These limits prevent mistakes by agents that use the MCP server or <code>/api/v1</code>. They do not stop a program that sends the web page's own commands.</p>
+                    <div class="settings-row">
+                        <span class="agent-status" role="status"></span>
+                        <button type="submit" class="agent-save" disabled>Save</button>
+                    </div>
+                </form>
+
             </div>
+        </div>
+
+        <div id="template-agents" class="app-content">
+            <div class="agents-layout">
+                <div class="agents-head">
+                    <div>
+                        <div class="agents-state" role="status"></div>
+                        <div class="agents-detail"></div>
+                    </div>
+                    <button type="button" class="agents-toggle">Stop</button>
+                </div>
+                <p class="settings-note">Stop switches off the outputs that agents switched on. Outputs set on this page or by a script stay as they are. Until you allow agents again, or the board restarts, they can only read, measure and switch everything off.</p>
+                <div class="agents-error" role="alert" hidden></div>
+                <div class="agents-list"></div>
+            </div>
+        </div>
+
+        <div id="template-automation" class="app-content">
+            <div class="automation-layout">
+                <div class="automation-hint">JavaScript runs in this browser only. Use trusted scripts; closing this window stops tasks.</div>
+                <details class="automation-help">
+                    <summary>API reference</summary>
+                    <pre>await uart.setup(115200); await uart.write("hello\n");
+await uart.exchange("AT\r\n", "OK", 2000);
+await uart.read(1000); await uart.readUntil("\n", 2000); await uart.clear();
+await i2c.setup(100000); await i2c.scan();
+await i2c.write(0x3C, "00 FF"); await i2c.read(0x3C, 2);
+await i2c.writeRead(0x3C, "00", 2);
+await spi.setup(1000000); await spi.write("00 FF");
+await spi.read(2, 0xFF); await spi.writeRead("9F", 3, 0);
+await gpio.mode("D1", "out"); await gpio.write("D1", 1);
+await gpio.pull("D2", "up"); await gpio.pwm("D3", 1000, 50);
+log(await gpio.read("D2")); log(await analog.read("A1"));
+await power.setVoltage(3.3); await power.setCurrentLimit(500);
+await power.setEnabled(true); log(await power.read());
+const panel = await dashboard.create({ id: "reading", type: "value" });
+await panel.update(42);
+await sleep(1000); log("result", value); record({ voltage: 3.3 });
+await every(1000, async () => { /* return false to stop */ });</pre>
+                    <a class="automation-doc-link" href="automation-api.txt" target="_blank" rel="noopener">Open full API guide for AI</a>
+                </details>
+                <div class="automation-tools">
+                    <select class="compact-select automation-scripts" aria-label="Saved script"></select>
+                    <button class="action-btn outline automation-save">Save script</button>
+                    <button class="action-btn outline automation-save-as">Save as</button>
+                    <button class="action-btn outline automation-delete">Delete</button>
+                    <button class="action-btn outline automation-import">Import</button>
+                    <input type="file" class="automation-import-file" accept=".js,.txt,text/javascript,text/plain" hidden>
+                    <button class="action-btn outline automation-export">Export</button>
+                </div>
+                <div class="automation-tools">
+                    <select class="compact-select automation-examples" aria-label="Built-in example">
+                        <option value="">Choose an example...</option>
+                        <option value="i2cScan">I2C scan and check</option>
+                        <option value="i2cRegister">I2C read a register</option>
+                        <option value="uartCommand">UART command and reply</option>
+                        <option value="uartListen">UART listen only</option>
+                        <option value="spiId">SPI read JEDEC ID</option>
+                        <option value="gpioBlink">GPIO output pulse</option>
+                        <option value="analogRecord">Record an analog input</option>
+                        <option value="powerSetup">Adjustable power setup</option>
+                        <option value="powerDashboard">Power telemetry dashboard</option>
+                        <option value="dashboardDemo">Dashboard styles (simulated)</option>
+                        <option value="dashboardCompact">Pinned compact dashboard (simulated)</option>
+                        <option value="dashboardFonts">Dashboard font samples</option>
+                    </select>
+                    <button class="action-btn outline automation-load">Load example</button>
+                    <select class="compact-select automation-snippets" aria-label="Insert an API snippet">
+                        <option value="">Insert API snippet...</option>
+                        <option value="uart.setup">uart.setup(baud)</option>
+                        <option value="uart.write">uart.write(text)</option>
+                        <option value="uart.exchange">uart.exchange(text, expected, timeoutMs)</option>
+                        <option value="uart.read">uart.read(timeoutMs)</option>
+                        <option value="uart.readUntil">uart.readUntil(expected, timeoutMs)</option>
+                        <option value="uart.clear">uart.clear()</option>
+                        <option value="i2c.setup">i2c.setup(baud)</option>
+                        <option value="i2c.scan">i2c.scan()</option>
+                        <option value="i2c.write">i2c.write(address, hex)</option>
+                        <option value="i2c.read">i2c.read(address, length)</option>
+                        <option value="i2c.writeRead">i2c.writeRead(address, hex, length)</option>
+                        <option value="spi.setup">spi.setup(baud)</option>
+                        <option value="spi.write">spi.write(hex)</option>
+                        <option value="spi.read">spi.read(length, pad)</option>
+                        <option value="spi.writeRead">spi.writeRead(hex, length, pad)</option>
+                        <option value="gpio.mode">gpio.mode(pin, mode)</option>
+                        <option value="gpio.write">gpio.write(pin, value)</option>
+                        <option value="gpio.read">gpio.read(pin)</option>
+                        <option value="gpio.pull">gpio.pull(pin, pull)</option>
+                        <option value="gpio.pwm">gpio.pwm(pin, frequency, duty)</option>
+                        <option value="gpio.drive">gpio.drive(pin, milliamps)</option>
+                        <option value="analog.read">analog.read(channel)</option>
+                        <option value="power.setEnabled">power.setEnabled(enabled)</option>
+                        <option value="power.setVoltage">power.setVoltage(volts)</option>
+                        <option value="power.setCurrentLimit">power.setCurrentLimit(milliamps)</option>
+                        <option value="power.read">power.read()</option>
+                        <option value="dashboard.create">dashboard.create(options)</option>
+                        <option value="sleep">sleep(ms)</option>
+                        <option value="every">every(ms, callback)</option>
+                        <option value="record">record(values)</option>
+                        <option value="log">log(...values)</option>
+                    </select>
+                </div>
+                <textarea class="automation-editor" aria-label="Automation JavaScript" spellcheck="false"></textarea>
+                <div class="automation-syntax" role="status" aria-live="polite"></div>
+                <div class="automation-ports" aria-label="Interfaces reserved for automation">
+                    <span class="ctrl-label">Reserve</span>
+                    <label><input type="checkbox" value="uart"> UART</label>
+                    <label><input type="checkbox" value="i2c"> I2C</label>
+                    <label><input type="checkbox" value="spi"> SPI</label>
+                    <label><input type="checkbox" value="gpio"> GPIO</label>
+                    <label><input type="checkbox" value="power"> Power</label>
+                </div>
+                <label class="automation-safe-label" title="Applies to Stop, errors, a closed page and a lost connection, not to a script that finishes normally">
+                    <input type="checkbox" class="automation-safe" checked>
+                    If stopped early, set the pins the script drove to input and turn ADJ off if it changed power
+                </label>
+                <div class="automation-controls">
+                    <button class="action-btn outline automation-run">Run now</button>
+                    <button class="action-btn outline automation-stop" disabled>Stop</button>
+                    <span class="ctrl-label">Delay</span>
+                    <input type="number" class="cmd-input automation-delay" value="1" min="0" max="2147483" step="0.1" aria-label="Delay in seconds">
+                    <span class="ctrl-label">seconds</span>
+                    <select class="compact-select automation-mode" aria-label="Schedule mode">
+                        <option value="once">Once after delay</option>
+                        <option value="repeat">Repeat after delay</option>
+                    </select>
+                    <button class="action-btn outline automation-schedule">Schedule</button>
+                </div>
+                <div class="automation-status" role="status" aria-live="polite">Idle</div>
+                <pre class="automation-log" aria-label="Automation output"></pre>
+                <div class="automation-tools">
+                    <button class="action-btn outline automation-data" disabled>Download data</button>
+                </div>
+            </div>
+            <dialog class="automation-close-dialog" aria-label="Close Automation">
+                <h2>Close Automation?</h2>
+                <p>Running tasks will stop and unsaved script changes will be lost.</p>
+                <div class="automation-close-actions">
+                    <button type="button" class="action-btn outline automation-close-cancel" autofocus>Cancel</button>
+                    <button type="button" class="action-btn automation-close-confirm">Close Automation</button>
+                </div>
+            </dialog>
         </div>
 
         <div id="template-i2c" class="app-content">
@@ -664,12 +850,13 @@
                 <div class="bus-controls">
                     <div class="control-bar">
                         <span class="ctrl-label">Addr (Hex)</span>
-                        <input type="text" id="i2c-addr" class="cmd-input" style="width: 70px;" placeholder="3C">
+                        <input type="text" id="i2c-addr" class="cmd-input" style="width: 70px;" placeholder="3C" aria-label="I2C address in hex" title="7-bit address: 08 to 77">
                         <span class="ctrl-label">Tx (Hex)</span>
-                        <input type="text" id="i2c-tx" class="cmd-input" placeholder="00FF">
+                        <input type="text" id="i2c-tx" class="cmd-input" placeholder="00FF" aria-label="I2C transmit bytes in hex" title="Hex byte pairs, optionally separated by spaces">
                         <span class="ctrl-label">Rx Len</span>
-                        <input type="number" id="i2c-rx-len" class="cmd-input" style="width: 70px;" value="1" min="0" step="1">
+                        <input type="number" id="i2c-rx-len" class="cmd-input" style="width: 70px;" value="1" min="1" max="128" step="1" aria-label="I2C receive length in bytes">
                     </div>
+                    <div class="bus-validation" role="status" aria-live="polite"></div>
                     <div class="control-bar">
                         <button class="action-btn outline" id="btn-i2c-write">Write</button>
                         <button class="action-btn outline" id="btn-i2c-read">Read</button>
@@ -686,6 +873,8 @@
                             </button>
                         </div>
                     </div>
+                    <div class="port-status" role="status" aria-live="polite"></div>
+                    <div class="command-slots"></div>
                 </div>
             </div>
         </div>
@@ -710,12 +899,13 @@
                 <div class="bus-controls">
                     <div class="control-bar">
                         <span class="ctrl-label">Tx (Hex)</span>
-                        <input type="text" id="spi-tx" class="cmd-input" placeholder="00FFAA">
+                        <input type="text" id="spi-tx" class="cmd-input" placeholder="00FFAA" aria-label="SPI transmit bytes in hex" title="Hex byte pairs, optionally separated by spaces">
                         <span class="ctrl-label">Rx Len</span>
-                        <input type="number" id="spi-rx-len" class="cmd-input" style="width: 70px;" value="1" min="0" step="1">
+                        <input type="number" id="spi-rx-len" class="cmd-input" style="width: 70px;" value="1" min="0" max="128" step="1" aria-label="SPI receive length in bytes">
                         <span class="ctrl-label">Pad (Hex)</span>
-                        <input type="text" id="spi-pad" class="cmd-input" style="width: 70px;" value="00">
+                        <input type="text" id="spi-pad" class="cmd-input" style="width: 70px;" value="00" aria-label="SPI padding byte in hex" title="One hex byte, e.g. 00 or FF">
                     </div>
+                    <div class="bus-validation" role="status" aria-live="polite"></div>
                     <div class="control-bar">
                         <button class="action-btn outline" id="btn-spi-write">Write</button>
                         <button class="action-btn outline" id="btn-spi-read">Read</button>
@@ -731,6 +921,8 @@
                             </button>
                         </div>
                     </div>
+                    <div class="port-status" role="status" aria-live="polite"></div>
+                    <div class="command-slots"></div>
                 </div>
             </div>
         </div>
@@ -780,13 +972,21 @@
                 </div>
                 <div class="menu-item">
                     <label>PWM Frequency (Hz)</label>
-                    <input type="number" min="1" max="1000000" value="1000" placeholder="e.g. 1000">
+                    <input type="number" min="12" max="1000000" value="1000" placeholder="e.g. 1000">
                 </div>
             </div>
         </div>
     </template>
 
     <script src="winbox.js"></script>
+    <script src="port-locks.js"></script>
+    <script src="command-slots.js"></script>
+    <script src="dashboard.js"></script>
+    <script src="codemirror.min.js"></script>
+    <script src="codemirror-javascript.min.js"></script>
+    <script src="automation-editor.js"></script>
+    <script src="automation.js"></script>
+    <script src="uart-ansi.js"></script>
     <script src="app.js"></script>
 </body>
 </html>
